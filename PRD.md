@@ -6,8 +6,8 @@
 | **Produk** | TERATUR (`teratur.id`) |
 | **Dokumen** | PRD Backend (bukan implementasi frontend) |
 | **Penulis** | Backend Product / Engineering |
-| **Tanggal** | 2026-09-04 |
-| **Status** | Draft |
+| **Tanggal** | 2026-12-08 |
+| **Status** | Implemented (v1) |
 | **Audiens** | Engineer backend, tech lead, QA |
 | **Sumber kebenaran UI** | `frontend/` (mock-only; belum terhubung API) |
 
@@ -19,7 +19,7 @@ TERATUR adalah SaaS web operations-management untuk usaha F&B (coffee shop, bake
 
 Frontend (`frontend/`) sudah dibangun dengan React 19 + Vite + Ant Design + Zustand + TanStack Query + Axios, tetapi **seluruh data masih mock**. Backend greenfield ini harus menyediakan kontrak API yang cukup agar setiap layar operasional di dashboard dapat diganti dari mock ke data nyata **tanpa menebak field, enum, atau rumus KPI**.
 
-Dokumen ini mendefinisikan **apa yang harus disediakan backend v1**: tenancy, auth, master data, stok, POS, pengeluaran, karyawan (inti), laporan, entitlement paket, dan stub Chat AI. Implementasi teknis ada di `backend/DESIGN.md`.
+Dokumen ini mendefinisikan **apa yang harus disediakan backend v1**: tenancy, auth, master data, stok, POS, pengeluaran, karyawan & payroll, laporan, entitlement paket, dan Chat AI. Implementasi teknis & skema database ada di [`backend/ERD.md`](./ERD.md).
 
 ---
 
@@ -52,7 +52,8 @@ Usaha F&B kecil–menengah mencatat penjualan, stok, dan resep di spreadsheet/Wh
 
 ## 3. Background & Current State
 
-- Folder `backend/` kosong (greenfield).
+- Backend sudah diimplementasikan menggunakan **Cloudflare Workers + Hono + Cloudflare D1 (SQLite) + Drizzle ORM + Zod + OpenAPI** (`src/worker.ts`).
+- Endpoint mounted di `/api/v1` (dan alias `/api`), dengan dokumentasi OpenAPI di `/openapi.json` serta healthcheck di `/healthz` dan `/health`.
 - API client frontend: `frontend/src/api/client.ts`
   - Base URL: `import.meta.env.VITE_API_URL \|\| 'http://localhost:3000/api'` (`frontend/src/utils/constants.ts`)
   - Header `Authorization: Bearer <token>` dari `localStorage.auth_token`

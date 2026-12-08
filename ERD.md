@@ -1,14 +1,14 @@
-# Technical Design Document — TERATUR Backend
+# Technical Design & ERD — TERATUR Backend
 
 | Field | Value |
 |---|---|
-| **Judul** | TERATUR Backend — Technical Design (v1) |
+| **Judul** | TERATUR Backend — Technical Design & ERD (v1) |
 | **Produk** | TERATUR (`teratur.id`) |
-| **Dokumen** | DESIGN Backend (bukan implementasi frontend) |
+| **Dokumen** | ERD & Technical Design Backend (bukan implementasi frontend) |
 | **Penulis** | Backend Engineering |
-| **Tanggal** | 2026-09-04 |
-| **Status** | Draft |
-| **Stack wajib** | Express + TypeScript + PostgreSQL + Drizzle ORM + Zod |
+| **Tanggal** | 2026-12-08 |
+| **Status** | Implemented (v1) |
+| **Stack wajib** | Cloudflare Workers + Hono + Cloudflare D1 (SQLite) + Drizzle ORM + Zod + OpenAPI |
 | **PRD** | [`backend/PRD.md`](./PRD.md) |
 
 Dokumen ini adalah spesifikasi implementasi. Engineer harus dapat menyalin schema, folder, dan katalog API ke kode tanpa menebak.
@@ -17,7 +17,7 @@ Dokumen ini adalah spesifikasi implementasi. Engineer harus dapat menyalin schem
 
 ## 1. Overview
 
-Backend greenfield menyediakan REST JSON di bawah `/api/v1` untuk dashboard mock di `frontend/`. Setiap request tenant-scoped (`organizationId` di JWT + filter Drizzle wajib). Stok memakai **ledger append-only** (`stock_movements`) plus snapshot `inventory_balances`; penjualan `made_to_order` meledakkan BOM dalam **satu transaksi PostgreSQL** dengan row-lock balance.
+Backend menyediakan REST JSON di bawah `/api/v1` (dengan alias `/api`) di atas **Cloudflare Workers + Hono + Cloudflare D1 (SQLite) + Drizzle ORM**. Setiap request tenant-scoped (`organizationId` di JWT + filter Drizzle wajib). Stok memakai **ledger append-only** (`stock_movements`) plus snapshot `inventory_balances`; penjualan `made_to_order` meledakkan BOM dalam transaksi database.
 
 Client yang sudah ada (`frontend/src/api/client.ts`) memakai:
 
@@ -25,7 +25,7 @@ Client yang sudah ada (`frontend/src/api/client.ts`) memakai:
 - `Authorization: Bearer` dari `localStorage.auth_token`
 - 401 → hapus token
 
-**Keputusan base path:** server Express listen `:3000`, mount router di `/api/v1`. Frontend **harus** set `VITE_API_URL=http://localhost:3000/api/v1` saat wiring. Tidak ada alias `/api` tanpa versi (hindari pecah kontrak nanti). Health check tetap di `/healthz` (di luar prefix).
+**Keputusan base path:** server Hono di Cloudflare Workers (`src/worker.ts`) me-mount router di `/api/v1` serta alias `/api`. Dokumentasi OpenAPI tersedia di `/openapi.json`, dan health check di `/healthz` serta `/health`.
 
 Load asumsi v1: ~100 org, 1–20 outlet, <50 kasir konkuren, POS p95 < 300 ms, dashboard p95 < 500 ms.
 
@@ -68,54 +68,61 @@ NestJS, Prisma, session cookie sebagai auth primer, LLM production, payment gate
 
 | Item | Nilai |
 |---|---|
-| Node | `22.x` LTS (`engines.node: >=22 <23`) |
+| Runtime | Cloudflare Workers (`wrangler`, `nodejs_compat`), Node `22.x` LTS untuk tooling |
 | Package manager | npm 10+ |
-| Language | TypeScript 5.7+, `"strict": true`, `"module": "NodeNext"` |
-| HTTP | `express@5` |
-| DB | PostgreSQL 16 |
-| ORM | `drizzle-orm` + `drizzle-kit` + `postgres` (postgres.js) |
-| Validasi | `zod@3` |
-| Auth hash | `argon2` (argon2id) |
-| JWT | `jose` (atau `jsonwebtoken` — pilih `jose`) |
-| Log | `pino` + `pino-http` |
-| Test | `vitest` + `supertest` |
-| Lint | `eslint` + `typescript-eslint` |
-| Dev | `tsx watch`, `docker compose` postgres |
+| Language | TypeScript 5.5+, `"strict": true` |
+| HTTP | `hono@^4.13.23` |
+| DB | Cloudflare D1 (SQLite) |
+| ORM | `drizzle-orm@^0.33.0` + `drizzle-kit@^0.24.2` |
+| Validasi & OpenAPI | `zod@^3.23.8` + `@asteasolutions/zod-to-openapi@^7.3.4` |
+| ID | `ulid@^2.3.0` |
+| JWT | `jose@^5.8.0` |
+| Email | Mailjet REST API (`src/lib/mailer.ts`) |
+| AI / RAG | External RAG service (`RAG_SERVICE_URL`) + fallback |
+| Test | `vitest` |
+| Dev & Deploy | `wrangler dev`, `wrangler deploy` |
 
 Scripts `package.json`:
 
 ```json
 {
   "scripts": {
-    "dev": "tsx watch src/server.ts",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/server.js",
-    "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
-    "db:push": "drizzle-kit push",
-    "db:seed": "tsx src/db/seed.ts",
-    "db:studio": "drizzle-kit studio",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "tsx node_modules/drizzle-kit/bin.cjs generate",
+    "db:migrate:local": "wrangler d1 migrations apply teratur-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply teratur-db --remote",
+    "db:studio": "tsx node_modules/drizzle-kit/bin.cjs studio",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test-watch": "vitest",
+    "test-coverage": "vitest run --coverage"
   }
 }
 ```
 
-Env (Zod parse di `src/config/env.ts`):
+Konfigurasi `wrangler.jsonc` & secrets (`.dev.vars` lokal / `wrangler secret put` produksi):
 
 ```
-NODE_ENV=development|test|production
-PORT=3000
-DATABASE_URL=postgres://teratur:teratur@localhost:5432/teratur
+# Vars (wrangler.jsonc)
+NODE_ENV=development
+APP_TZ=Asia/Makassar
+CORS_ORIGINS=http://localhost:5173
+APP_URL=http://localhost:5173
+MAIL_FROM_NAME=Teratur
+SEED_DEMO=true
+LOG_LEVEL=info
+
+# Secrets (.dev.vars / wrangler secret)
 JWT_ACCESS_SECRET=  (min 32 chars)
 JWT_REFRESH_SECRET=
 OTP_PEPPER=
-APP_TZ=Asia/Makassar
-CORS_ORIGINS=http://localhost:5173
-SMTP_URL=  (kosong = log OTP ke stdout)
-SEED_DEMO=true
-LOG_LEVEL=info
+MAILJET_API_KEY=
+MAILJET_SECRET_KEY=
+MAIL_FROM_EMAIL=
+RAG_SERVICE_URL=
+RAG_SERVICE_API_KEY=
 ```
 
 ### 4.2 Folder structure
