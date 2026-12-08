@@ -9,7 +9,7 @@
 | **Tanggal** | 2026-12-08 |
 | **Status** | Implemented (v1) |
 | **Audiens** | Engineer backend, tech lead, QA |
-| **Sumber kebenaran UI** | `frontend/` (mock-only; belum terhubung API) |
+| **Sumber kebenaran UI** | `frontend/` (SPA React; terhubung ke API melalui `src/api/client.ts`) |
 
 ---
 
@@ -43,10 +43,10 @@ Usaha F&B kecil–menengah mencatat penjualan, stok, dan resep di spreadsheet/Wh
 
 | Persona | Contoh UI | Kebutuhan backend |
 |---|---|---|
-| **Owner** | Login “Portal Pemilik Bisnis”, demo `owner@teratur.id` (`frontend/src/pages/auth/LoginPage.tsx`) | Akses penuh org, semua outlet, billing, laporan, AI |
+| **Owner** | Login “Portal Pemilik Bisnis”, demo `owner1@teratur.id` / `password123` (`frontend/src/pages/auth/LoginPage.tsx`) | Akses penuh org, semua outlet, billing, laporan, AI |
 | **Store Manager** | Role staf `Store Manager` (`frontend/src/pages/karyawan/KaryawanPage.tsx`) | Operasi 1+ outlet: stok, opname, shift, laporan outlet |
 | **Kasir** | Field `kasir` di transaksi (`frontend/src/pages/reports/LaporanTransaksiPage.tsx`) | POS, tutup shift kas, tidak boleh ubah resep/harga master |
-| **Head Barista / Barista / Kitchen / Helper** | Enum `StaffRole` di halaman karyawan | Lihat stok/menu; catat waste terbatas; tidak akses payroll/billing |
+| **Head Barista / Barista / Cook (Kitchen) / Helper** | Enum `StaffRole` di halaman karyawan | Lihat stok/menu; catat waste terbatas; tidak akses payroll/billing |
 
 ---
 
@@ -55,9 +55,9 @@ Usaha F&B kecil–menengah mencatat penjualan, stok, dan resep di spreadsheet/Wh
 - Backend sudah diimplementasikan menggunakan **Cloudflare Workers + Hono + Cloudflare D1 (SQLite) + Drizzle ORM + Zod + OpenAPI** (`src/worker.ts`).
 - Endpoint mounted di `/api/v1` (dan alias `/api`), dengan dokumentasi OpenAPI di `/openapi.json` serta healthcheck di `/healthz` dan `/health`.
 - API client frontend: `frontend/src/api/client.ts`
-  - Base URL: `import.meta.env.VITE_API_URL \|\| 'http://localhost:3000/api'` (`frontend/src/utils/constants.ts`)
+  - Base URL: hardcoded `https://teratur-system-production.up.railway.app/api` (`frontend/src/utils/constants.ts`); belum memakai `VITE_API_URL`
   - Header `Authorization: Bearer <token>` dari `localStorage.auth_token`
-  - HTTP 401 menghapus token dan redirect ke `/login` (catatan: rute login sebenarnya `/auth/login` di `frontend/src/router/routes.ts` — inkonsistensi frontend, **bukan** tanggung jawab backend)
+  - HTTP 401 mencoba refresh token otomatis; jika gagal, token dihapus dan user diarahkan ke `/login`
 - Timezone konstan: `Asia/Makassar`
 - App name: `Teratur.id`
 - Tidak ada halaman kasir POS terpisah di router, tetapi FAQ, dashboard, dan laporan transaksi mengasumsikan POS ada (`frontend/src/pages/help-center/index.tsx` FAQ “Kasir POS”). Backend **wajib** menyediakan API penjualan.
@@ -88,7 +88,7 @@ Usaha F&B kecil–menengah mencatat penjualan, stok, dan resep di spreadsheet/Wh
 8. Dashboard KPI + laporan transaksi/stok + export xlsx/pdf (async job).
 9. Gating paket (Starter vs Growth vs Pro vs Business).
 10. Stub Chat AI dengan kontrak tetap (boleh rule-based di v1).
-11. Seed demo: `owner@teratur.id` / `12345678` (bukan kredensial produksi).
+11. Seed demo: `owner1@teratur.id` (dan `owner2..4@teratur.id`) / `password123` (bukan kredensial produksi).
 
 ### 4.2 Non-goals v1 (fase kemudian)
 
@@ -158,7 +158,7 @@ Kode 6 digit (`Step2OTP`).
 Acceptance:
 
 - `POST /auth/otp/verify` { `registrationId`, `otp` }.
-- Sukses → status user `email_verified`, token sementara `onboardingToken` (15 menit) untuk langkah 3.
+- Sukses → status user tetap `pending`, `email_verified_at` diisi, dan `onboardingToken` (15 menit) diterbitkan untuk langkah 3.
 - Resend: `POST /auth/otp/resend`.
 
 **US-AUTH-03 — Lengkapi bisnis (langkah 3)**  
@@ -223,7 +223,7 @@ UI menampilkan `pemasok` sebagai string di bahan/pengeluaran. Backend v1: entita
 
 **US-SUP-01** CRUD supplier: `name`, `phone?`, `email?`, `notes?`, `isActive`.
 
-Plan: Starter boleh pakai string `supplierName` saja; Growth+ CRUD supplier penuh.
+Plan: field teks `supplierName` tersedia di bahan/pengeluaran untuk semua plan. Endpoint `/suppliers` di-gate `requirePlan('growth')` untuk seluruh router, sehingga Starter belum bisa membaca/mengelola entitas supplier (perlu diperbaiki di kode bila Starter harus bisa read).
 
 ### 6.5 Master bahan baku
 
@@ -239,7 +239,7 @@ Sumber: `frontend/src/components/shared/MasterDataMenu/bahan-baku/index.tsx`.
 | nama | `name` |
 | kategori | `category` enum |
 | satuan | `uom` |
-| hargaBeli | `purchasePriceIdr` (integer rupiah per **purchase UOM**; lihat DESIGN untuk UOM dasar) |
+| hargaBeli | `purchasePriceIdr` (integer rupiah per **purchase UOM**; lihat ERD §6.4 untuk UOM dasar) |
 | stokMinimal | `minStock` (numeric) |
 | pemasok | `supplierId` atau `supplierName` |
 | status | computed, tidak diinput create |
@@ -318,7 +318,7 @@ Aturan stok:
 
 Sumber: `frontend/src/pages/inventory/ManajemenPersediaanPage.tsx`.
 
-**US-TRF-01** Buat transfer: gudang asal ≠ tujuan, item, qty, satuan. Status awal `in_transit` (“Dalam Pengiriman”). `noTransfer` format `TRF/YYYYMMDD/NN` (timezone org).
+**US-TRF-01** Buat transfer: gudang asal ≠ tujuan, item, qty, satuan. Status awal `in_transit` (“Dalam Pengiriman”). `noTransfer` dihasilkan `generateDocumentNo(..., 'transfers')` dengan format `TRANSFERS/YYYYMMDD/NNN` (timezone org; prefix mengikuti nama modul).
 
 **US-TRF-02** Receive → `completed` (“Selesai”): stok tujuan bertambah, asal sudah berkurang saat create (atau saat receive — **keputusan: reserve/keluar di create, masuk di receive**; cancel mengembalikan stok asal).
 
@@ -378,7 +378,7 @@ Status: `paid` Lunas (v1 semua create langsung lunas — QRIS “konfirmasi luna
 - `finished_good`: OUT produk jadi (bukan bahan), kecuali resep juga diisi (opsional double — **keputusan: finished_good hanya OUT SKU produk**; bahan tidak diledakkan).
 - `pre_order`: tidak potong stok sampai status `paid` dan flag `fulfill` (v1: sama seperti made_to_order jika resep ada).
 
-Jika stok tidak cukup → seluruh sale rollback, `409 INSUFFICIENT_STOCK` + daftar SKU kurang.
+Jika stok tidak cukup → seluruh sale rollback. Implementasi saat ini melempar `400 INSUFFICIENT_STOCK` pada modul sales (operasi stok lain memakai `409`). Status perlu diseragamkan.
 
 **US-POS-03** Void/cancel dalam shift yang sama (Owner/Manager/Kasir dengan izin): stok dikembalikan movement `SALE_VOID`. Tidak boleh void setelah D+1 tanpa Owner.
 
@@ -437,7 +437,7 @@ status = difference == 0 ? balanced : variance
 
 `qrisSales` dihitung dari sale method qris (informasional, tidak masuk expected cash).
 
-**US-STF-05** Roster, performance, payroll: **baca-only stub** atau 501 `NOT_IMPLEMENTED` dengan message jelas — **non-goal v1** selain field gaji di master staf (untuk estimasi payroll = Σ base+allowance seperti mock).
+**US-STF-05** Roster dan performance: 501 `NOT_IMPLEMENTED` (Phase 2). Payroll **sudah diimplementasikan** di modul `/payroll` (`GET`/`POST`, owner/admin); stub `/staff/payroll` tetap 501 hanya untuk kompatibilitas.
 
 ### 6.14 Dashboard KPI
 
@@ -577,7 +577,7 @@ Identifier: UUID. Kode bisnis (`sku`, `noNota`) string. Timestamp ISO-8601 UTC; 
 
 ### 8.1 Identitas
 
-- Password: min 8, hash argon2id (detail DESIGN).
+- Password: min 8, hash **PBKDF2-SHA256 100.000 iterasi** dengan salt acak 16 byte (detail ERD §8.1).
 - Access JWT 15 menit + refresh (12 jam / 30 hari).
 - Frontend hanya menyimpan access token di `localStorage.auth_token` saat ini. Backend tetap mengembalikan `refreshToken`; frontend harus disimpan (disarankan `localStorage.auth_refresh` atau cookie httpOnly nanti). v1 API: refresh via body `{ refreshToken }`.
 
@@ -585,7 +585,7 @@ Identifier: UUID. Kode bisnis (`sku`, `noNota`) string. Timestamp ISO-8601 UTC; 
 
 Legend: F = full, R = read, C = create, U = update, A = approve, — = deny, O = outlet sendiri.
 
-| Resource | Owner | Store Manager | Kasir | Head Barista / Barista | Kitchen | Helper |
+| Resource | Owner | Store Manager | Kasir | Head Barista / Barista | Cook (Kitchen) | Helper |
 |---|---|---|---|---|---|---|
 | Org/billing/plan | F | — | — | — | — | — |
 | Outlet/warehouse | F | R + U nama gudang O | R O | R O | R O | R O |
@@ -607,6 +607,8 @@ Legend: F = full, R = read, C = create, U = update, A = approve, — = deny, O =
 | AI chat | F | F O | — | — | — | — |
 
 Owner selalu bypass outlet restriction kecuali write yang butuh `X-Outlet-Id`.
+
+> **Catatan implementasi:** matriks di atas adalah target produk. `authorizeStaff` di kode masih memakai nama peran legacy (`manager`, `kitchen`) sehingga `store_manager`, `head_barista`, dan `cook` belum dipetakan. Sampai bug ini diperbaiki, operasi tersebut hanya bisa dilakukan owner/admin. Lihat ERD §12.
 
 ---
 
@@ -726,7 +728,7 @@ selaras FAQ `frontend/src/pages/help-center/index.tsx`.
 | POS p95 | < 300 ms (create sale, termasuk stok) |
 | Dashboard p95 | < 500 ms (agregat pre-aggregate harian) |
 | Availability | 99.5% monthly v1 (bukan 99.9 Enterprise landing) |
-| Consistency stok | Serializable/row-lock per balance; tidak lost update |
+| Consistency stok | `db.batch()` atomik D1 (tidak ada row-lock); tidak lost update |
 | Timezone | Asia/Makassar |
 | Currency | IDR; money integer rupiah; qty numeric 4 desimal |
 | Audit | semua write stok, sale void, opname approve, auth |
@@ -755,7 +757,7 @@ selaras FAQ `frontend/src/pages/help-center/index.tsx`.
 
 Kode utama: `INVALID_CREDENTIALS`, `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `PLAN_REQUIRED`, `NOT_FOUND`, `CONFLICT`, `IDEMPOTENCY_CONFLICT`, `INSUFFICIENT_STOCK`, `SHIFT_OPEN`, `RATE_LIMITED`, `OTP_INVALID`, `OTP_EXPIRED`.
 
-HTTP: 400 validasi, 401 auth, 403 izin/plan, 404, 409 konflik/stok/idempotency beda payload, 422 bisnis, 429, 500.
+HTTP yang dipakai saat ini: 400 validasi/bisnis (`INSUFFICIENT_STOCK` pada sale), 401 auth, 403 izin/plan, 404, 409 konflik stok/idempotency, 500, dan 501 untuk stub roster/performance. Kode `422` dan `429` belum dipakai (rate limit belum dipasang).
 
 ### 12.2 Empty
 
@@ -769,19 +771,22 @@ Header `Idempotency-Key` (UUID). Scope: `organizationId + userId + method + path
 
 ## 13. Seed & demo
 
-Non-production:
+Non-production. Seed membuat 4 organisasi demo, 8 outlet, dan 4 owner:
+
+| Organisasi | Outlet | Owner |
+|---|---|---|
+| Kopi Teratur | Kopi Teratur - Braga, Kopi Teratur - Dago | `owner1@teratur.id` |
+| Seduh Selaras | Seduh Selaras - Senopati, Seduh Selaras - Kemang | `owner2@teratur.id` |
+| Rasa Kembara | Rasa Kembara - Malioboro, Rasa Kembara - Prawirotaman | `owner3@teratur.id` |
+| Nusa Rasa Hospitality | Nusa Rasa - Ubud, Nusa Rasa - Canggu | `owner4@teratur.id` |
 
 | Field | Value |
 |---|---|
-| Email | `owner@teratur.id` |
-| Password | `12345678` |
-| Nama | Julian Firmansyah |
-| Org | Kopi Susu Teratur |
-| Outlet | Kopi Teratur Flagship |
-| Plan | `pro` (agar semua menu UI bisa di-demo) |
+| Password (semua akun demo) | `password123` |
+| Plan | `pro`, `outletLimit = 10` |
 | Bahan/produk/stok/sales | selaras mock UI (Greenfield, House Blend, dll.) |
 
-Produksi: seed ini **mati**.
+Produksi: seed ini **mati** (`SEED_DEMO=false`).
 
 ---
 
@@ -805,7 +810,7 @@ Frontend, payment gateway, QRIS PSP, hardware, LLM penuh, payroll resmi, e-comme
 
 ## 16. Phased delivery
 
-### Phase 0 — Foundation (PR 1–3 DESIGN)
+### Phase 0 — Foundation (PR 1–3 ERD)
 
 Auth, org/outlet, middleware, schema, seed.
 
@@ -830,7 +835,7 @@ Batch costing, purchasing, produksi, arus kas, approval, multi-outlet limits, AP
 3. Apakah finished good dengan resep juga meledakkan bahan saat dijual? **v1 tidak.**
 4. Refresh token storage di frontend (localStorage vs cookie) — perlu keputusan FE.
 5. Invite staf ke login kapan? **Phase 2.**
-6. Unit cost: numeric(14,4) vs integer millirupiah — lihat DESIGN (dipilih numeric(14,4) untuk cost/qty, integer untuk total uang).
+6. Unit cost: `real` untuk qty/unit cost, `integer` untuk total uang — lihat ERD §7.1 dan §6.4.
 7. Redirect 401 frontend ke `/login` vs `/auth/login` — bug FE.
 
 ---
@@ -863,4 +868,4 @@ Batch costing, purchasing, produksi, arus kas, approval, multi-outlet limits, AP
 - `frontend/src/api/client.ts` — Axios interceptor
 - `frontend/src/router/routes.ts` — rute dashboard
 - Help center FAQ ROP & waste: `frontend/src/pages/help-center/index.tsx`
-- DESIGN: `backend/DESIGN.md`
+- DESIGN: `backend/ERD.md` (dokumen ini menggantikan referensi `backend/DESIGN.md` yang tidak ada)

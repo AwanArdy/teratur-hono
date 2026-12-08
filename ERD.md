@@ -11,21 +11,22 @@
 | **Stack wajib** | Cloudflare Workers + Hono + Cloudflare D1 (SQLite) + Drizzle ORM + Zod + OpenAPI |
 | **PRD** | [`backend/PRD.md`](./PRD.md) |
 
-Dokumen ini adalah spesifikasi implementasi. Engineer harus dapat menyalin schema, folder, dan katalog API ke kode tanpa menebak.
+Dokumen ini adalah spesifikasi implementasi. Sumber kebenaran utama tetap **kode** di `backend/src/`; dokumen ini menjelaskan kontrak dan keputusan desain yang berlaku. Jika terjadi perbedaan, kode menang dan dokumen harus diperbarui.
 
 ---
 
 ## 1. Overview
 
-Backend menyediakan REST JSON di bawah `/api/v1` (dengan alias `/api`) di atas **Cloudflare Workers + Hono + Cloudflare D1 (SQLite) + Drizzle ORM**. Setiap request tenant-scoped (`organizationId` di JWT + filter Drizzle wajib). Stok memakai **ledger append-only** (`stock_movements`) plus snapshot `inventory_balances`; penjualan `made_to_order` meledakkan BOM dalam transaksi database.
+Backend menyediakan REST JSON di bawah `/api/v1` (dengan alias `/api`) di atas **Cloudflare Workers + Hono + Cloudflare D1 (SQLite) + Drizzle ORM**. Setiap request tenant-scoped (`organizationId` di JWT + filter Drizzle wajib). Stok memakai **ledger append-only** (`stock_movements`) plus snapshot `inventory_balances`; penjualan `made_to_order`/`pre_order` meledakkan BOM dalam satu batch D1.
 
-Client yang sudah ada (`frontend/src/api/client.ts`) memakai:
+Client yang sudah ada (`frontend/src/api/client.ts`) memakai konfigurasi dari `frontend/src/utils/constants.ts`:
 
-- `baseURL = import.meta.env.VITE_API_URL || 'http://localhost:3000/api'`
+- `baseURL = "https://teratur-system-production.up.railway.app/api"` (hardcoded; belum memakai `VITE_API_URL`)
 - `Authorization: Bearer` dari `localStorage.auth_token`
-- 401 → hapus token
+- Header `X-Outlet-Id` dari `localStorage.active_outlet_id`
+- 401 → mencoba refresh token, lalu redirect `/login` bila gagal
 
-**Keputusan base path:** server Hono di Cloudflare Workers (`src/worker.ts`) me-mount router di `/api/v1` serta alias `/api`. Dokumentasi OpenAPI tersedia di `/openapi.json`, dan health check di `/healthz` serta `/health`.
+**Keputusan base path:** server Hono (`src/worker.ts`) me-mount router di `/api/v1` serta alias `/api`. Dokumentasi OpenAPI tersedia di `/openapi.json`, dan health check di `/healthz` serta `/health`.
 
 Load asumsi v1: ~100 org, 1–20 outlet, <50 kasir konkuren, POS p95 < 300 ms, dashboard p95 < 500 ms.
 
@@ -33,14 +34,15 @@ Load asumsi v1: ~100 org, 1–20 outlet, <50 kasir konkuren, POS p95 < 300 ms, d
 
 ## 2. Background & Motivation
 
-`backend/` kosong. UI sudah lengkap secara mock (auth 3 langkah, master bahan/produk/inventory, persediaan transfer/opname/waste, pengeluaran, karyawan+shift, laporan, chat AI, profil). Tanpa kontrak backend yang ketat, FE akan mengarang field yang bertentangan dengan mock (contoh paket Starter/Growth/Pro/Business vs Teratur Free/Pro vs Starter/Pro/Enterprise).
+Backend diimplementasikan penuh di `backend/` dengan Workers + D1. UI web sudah ada (auth 3 langkah, master bahan/produk/inventory, persediaan transfer/opname/waste, pengeluaran, karyawan+shift, laporan, chat AI, profil). Aplikasi kasir (Flutter) juga sudah ada dengan mode offline terbatas.
 
-PRD sudah merukunkan:
+Keputusan produk yang mengikat:
 
-- Plan canonical, timezone `Asia/Makassar`, money integer rupiah + unit cost `numeric(14,4)`.
-- Stok tidak boleh negatif; COGS dari snapshot ledger, bukan hitung ulang harga kini.
-
-DESIGN menjabarkan **bagaimana** itu dibangun di Express+Drizzle.
+- Plan canonical: `free_trial`, `starter`, `growth`, `pro`, `business`.
+- Timezone operasional `Asia/Makassar` (WITA, UTC+8).
+- Money integer rupiah; qty dan unit cost memakai `REAL` (SQLite) untuk presisi pecahan.
+- Stok tidak boleh negatif; COGS dari snapshot ledger.
+- D1 tidak mendukung `SELECT ... FOR UPDATE`; konsistensi stok dijaga dengan **`db.batch()` atomik** (lihat §7.4).
 
 ---
 
@@ -48,17 +50,17 @@ DESIGN menjabarkan **bagaimana** itu dibangun di Express+Drizzle.
 
 ### 3.1 Goals teknis v1
 
-1. Runtime Node 22 LTS, TypeScript strict, npm (selaras `frontend/package-lock.json`).
-2. Layering: route → middleware (requestId, auth, rbac, plan, zod, outlet) → service → repo Drizzle.
-3. Schema lengkap + migrasi drizzle-kit + seed demo `owner@teratur.id`.
+1. Runtime Cloudflare Workers, TypeScript strict, npm.
+2. Layering: route → middleware (requestId, auth, rbac, plan, outlet, idempotency) → service → repo Drizzle.
+3. Schema lengkap (34 tabel) + migrasi drizzle-kit + seed demo multi-org.
 4. Isolasi tenant teruji (test negatif: org A tidak baca org B).
-5. POS + stok konsisten di bawah beban kasir konkuren (row lock).
-6. Observability: pino + `requestId` + metrik latency/error.
+5. POS + stok konsisten di bawah beban kasir konkuren (batch atomik).
+6. Observability: logger JSON + `requestId`.
 7. Kontrak error `{ error: { code, message, details? }, requestId }`.
 
 ### 3.2 Non-goals
 
-NestJS, Prisma, session cookie sebagai auth primer, LLM production, payment gateway, job queue berat (v1: `setImmediate`/pg table `export_jobs` + worker in-process cukup), frontend.
+NestJS, Prisma, session cookie sebagai auth primer, LLM production-grade, payment gateway, job queue berat, frontend.
 
 ---
 
@@ -68,18 +70,18 @@ NestJS, Prisma, session cookie sebagai auth primer, LLM production, payment gate
 
 | Item | Nilai |
 |---|---|
-| Runtime | Cloudflare Workers (`wrangler`, `nodejs_compat`), Node `22.x` LTS untuk tooling |
-| Package manager | npm 10+ |
+| Runtime | Cloudflare Workers (`wrangler`, `nodejs_compat`), Node `>=22 <23` untuk tooling |
+| Package manager | npm |
 | Language | TypeScript 5.5+, `"strict": true` |
 | HTTP | `hono@^4.13.23` |
 | DB | Cloudflare D1 (SQLite) |
 | ORM | `drizzle-orm@^0.33.0` + `drizzle-kit@^0.24.2` |
 | Validasi & OpenAPI | `zod@^3.23.8` + `@asteasolutions/zod-to-openapi@^7.3.4` |
-| ID | `ulid@^2.3.0` |
+| ID | `crypto.randomUUID()`; `ulid@^2.3.0` tersedia untuk kebutuhan lain |
 | JWT | `jose@^5.8.0` |
 | Email | Mailjet REST API (`src/lib/mailer.ts`) |
 | AI / RAG | External RAG service (`RAG_SERVICE_URL`) + fallback |
-| Test | `vitest` |
+| Test | `vitest@^2.0.5` |
 | Dev & Deploy | `wrangler dev`, `wrangler deploy` |
 
 Scripts `package.json`:
@@ -115,7 +117,7 @@ SEED_DEMO=true
 LOG_LEVEL=info
 
 # Secrets (.dev.vars / wrangler secret)
-JWT_ACCESS_SECRET=  (min 32 chars)
+JWT_ACCESS_SECRET=          (min 32 chars)
 JWT_REFRESH_SECRET=
 OTP_PEPPER=
 MAILJET_API_KEY=
@@ -125,6 +127,8 @@ RAG_SERVICE_URL=
 RAG_SERVICE_API_KEY=
 ```
 
+Binding D1: `DB` → database `teratur-db`, `migrations_dir: "drizzle/migrations"`.
+
 ### 4.2 Folder structure
 
 ```
@@ -132,112 +136,88 @@ backend/
   package.json
   tsconfig.json
   drizzle.config.ts
-  docker-compose.yml
-  Dockerfile
-  .env.example
+  wrangler.jsonc
+  .dev.vars.example
+  .env.example                # legacy; tidak dipakai runtime Workers
+  docker-compose.yml          # legacy PostgreSQL; tidak dipakai D1
   drizzle/
     migrations/
-      0000_init.sql
+      0000_whole_red_wolf.sql
       meta/
   src/
-    server.ts                 # listen, graceful shutdown
-    app.ts                    # express() + middleware + routers
+    worker.ts                 # entrypoint Hono: middleware global + mount /api/v1 & /api
     config/
-      env.ts
-      constants.ts            # TTL, pagination, plan limits
+      constants.ts
     db/
-      client.ts               # drizzle + postgres.js
+      client.ts               # drizzle-orm/d1 + AsyncLocalStorage
       schema/
         index.ts              # re-export
         enums.ts
-        identity.ts           # users, orgs, outlets, ...
-        catalog.ts            # ingredients, products, recipes, suppliers
+        identity.ts
+        catalog.ts
         inventory.ts
         sales.ts
         expenses.ts
         staff.ts
+        ops.ts
         ai.ts
-        ops.ts                # idempotency, audit, exports, daily_metrics
-      migrate.ts
       seed.ts
     middleware/
-      requestId.ts
+      requestId (inline di worker.ts)
       errorHandler.ts
       authenticate.ts
       requireOutlet.ts
       authorize.ts            # RBAC
       requirePlan.ts
-      validate.ts             # zod
       idempotency.ts
-      rateLimit.ts
+      rateLimit.ts            # tersedia, belum dipasang
     lib/
       logger.ts
       money.ts
-      time.ts                 # WITA helpers (luxon atau date-fns-tz)
+      time.ts                 # WITA helpers (Intl)
       jwt.ts
-      password.ts
+      password.ts             # PBKDF2-SHA256
       otp.ts
       sku.ts
-      documentNo.ts           # INV/, TRF/
-      httpError.ts
+      documentNo.ts           # INV/, TRANSFERS/
+      mailer.ts
       pagination.ts
     modules/
-      auth/
-        auth.routes.ts
-        auth.service.ts
-        auth.repo.ts
-        auth.schemas.ts
-      me/
-      organizations/
-      outlets/
-      warehouses/
-      suppliers/
-      ingredients/
-      products/
-      inventory/
-      transfers/
-      opnames/
-      wastes/
-      sales/
-      expenses/
-      staff/
-      shifts/
-      dashboard/
-      reports/
-      billing/
-      ai/
-    jobs/
-      exportWorker.ts
-      dailyMetrics.ts
+      auth/  me/  organizations/  outlets/  warehouses/  suppliers/
+      ingredients/  products/  inventory/  transfers/  opnames/
+      wastes/  sales/  pos/  expenses/  staff/  shifts/  payroll/
+      dashboard/  reports/  billing/  ai/
+    docs/
+      openapi.ts
+      zodOpenapi.ts
   tests/
-    setup.ts
-    helpers.ts
-    tenant-isolation.test.ts
+    auth-plan.test.ts
+    pos-idempotency.test.ts
     sales-stock.test.ts
-    auth.test.ts
+    tenant-isolation.test.ts
 ```
 
-Satu modul = `*.routes.ts` (hanya wiring), `*.schemas.ts` (Zod), `*.service.ts` (aturan bisnis), `*.repo.ts` (SQL Drizzle). Tidak ada query di routes.
+Satu modul = `*.routes.ts` (wiring), `*.schemas.ts` (Zod), `*.service.ts` (aturan bisnis), `*.repo.ts` (SQL Drizzle). Tidak ada query di routes.
 
 ### 4.3 Layering & request lifecycle
 
-Urutan middleware di `app.ts`:
+Urutan middleware global di `src/worker.ts`:
 
-1. `helmet`
-2. `cors` (origin allowlist)
-3. `express.json({ limit: '1mb' })`
-4. `requestId` (header `X-Request-Id` atau ulid `req_…`)
-5. `pino-http`
-6. `rateLimit` global (lihat Security)
-7. Router `/api/v1`
+1. `secureHeaders()`
+2. `cors()` (origin allowlist dari `CORS_ORIGINS`)
+3. Request ID & request-scoped D1 (`createDb(c.env.DB)` + `dbStorage.run`), header `x-request-id`
+4. Health check (`/healthz`, `/health`)
+5. OpenAPI (`/openapi.json`)
+6. Router `/api/v1` (module routers)
+7. Alias `/api`
 8. 404 handler
-9. `errorHandler`
+9. `errorHandler` global (`HttpError`, `ZodError` → 400 `VALIDATION_ERROR`, sisanya 500)
 
 Per route terproteksi:
 
-`authenticate` → `requirePlan?` → `authorize(permission)` → `requireOutlet?` → `idempotency?` → `validate(schema)` → controller → service → repo.
+`authenticate` → `requirePlan?` → `authorize(...)` / `authorizeStaff(...)` → `requireOutlet?` → `requireIdempotencyKey?` → controller → service → repo.
 
-`authenticate` memverifikasi access JWT, load user+membership+subscription ke `req.ctx`:
+`authenticate` memverifikasi access JWT, lalu memuat user + membership + subscription ke `ctx`:
 
 ```ts
 type RequestContext = {
@@ -247,8 +227,8 @@ type RequestContext = {
   orgRole: 'owner' | 'admin' | 'staff';
   staffRole: StaffRole | null;
   staffId: string | null;
-  outletIds: string[];          // yang diizinkan
-  activeOutletId: string | null; // dari X-Outlet-Id
+  outletIds: string[];           // yang diizinkan
+  activeOutletId: string | null;  // dari X-Outlet-Id
   planCode: PlanCode;
   planStatus: 'trialing' | 'active' | 'expired';
 };
@@ -258,14 +238,14 @@ Repo **wajib** menerima `organizationId` sebagai argumen pertama; dilarang baca 
 
 ### 4.4 Multi-tenant isolation
 
-- Setiap tabel tenant-owned punya `organization_id uuid not null references organizations(id)`.
+- Setiap tabel tenant-owned punya `organization_id text not null references organizations(id)`.
 - Unique bisnis: `(organization_id, sku)`, `(organization_id, outlet_id, no_nota)`, dll.
 - Index leading column: `organization_id`.
 - `authenticate` gagal jika user `disabled` atau membership tidak ada.
-- Write outlet-scoped: `activeOutletId` harus ∈ `outletIds` (owner: semua outlet org).
+- Write outlet-scoped: `activeOutletId` harus ∈ `outletIds` (owner/admin: semua outlet org; staff: outlet yang ditugaskan).
 - Tes wajib: seed 2 org, request token A ke resource B → 404 (bukan 403) agar tidak enumeration.
 
-Tidak memakai PostgreSQL RLS di v1 (kompleks + drizzle). Bisa ditambah Phase 3 sebagai defense in depth.
+Tidak memakai row-level security karena D1/SQLite tidak menyediakannya; isolasi ditegakkan di layer query.
 
 ---
 
@@ -275,16 +255,18 @@ Tidak memakai PostgreSQL RLS di v1 (kompleks + drizzle). Bisa ditambah Phase 3 s
 
 ```mermaid
 flowchart LR
-  FE["Frontend React\nVITE_API_URL /api/v1\nBearer auth_token"]
-  API["Express API\nNode 22"]
-  PG[(PostgreSQL 16)]
-  SMTP["Email provider\nOTP / reset"]
-  OBJ["Local disk / S3 later\nexport xlsx pdf"]
+  FE["Frontend React\nconstants.ts → /api\nlocalStorage auth_token"]
+  APK["APK Flutter (kasir)\n/api/v1\nshared_preferences + sqflite"]
+  API["Hono on Cloudflare Workers\nsrc/worker.ts"]
+  D1[("Cloudflare D1\nSQLite")]
+  MAIL["Mailjet API"]
+  RAG["External RAG service"]
 
   FE -->|HTTPS JSON| API
-  API --> PG
-  API --> SMTP
-  API --> OBJ
+  APK -->|HTTPS JSON| API
+  API --> D1
+  API --> MAIL
+  API --> RAG
 ```
 
 ### 5.2 Request lifecycle
@@ -292,726 +274,199 @@ flowchart LR
 ```mermaid
 sequenceDiagram
   participant C as Client
-  participant M as Middleware
-  participant S as Service
-  participant R as Drizzle Repo
-  participant DB as PostgreSQL
+  participant W as worker.ts
+  participant A as authenticate
+  participant Z as zod / service
+  participant R as repo
+  participant D as D1
 
-  C->>M: POST /api/v1/sales + Bearer + Idempotency-Key + X-Outlet-Id
-  M->>M: requestId, auth JWT, RBAC, plan, Zod
-  M->>M: lookup idempotency_keys
-  alt key hit same hash
-    M-->>C: replay stored response
-  else key hit different hash
-    M-->>C: 409 IDEMPOTENCY_CONFLICT
-  else miss
-    M->>S: createSale(ctx, body)
-    S->>DB: BEGIN
-    S->>R: lock balances FOR UPDATE
-    R->>DB: insert sales, items, movements, update qty
-    S->>DB: COMMIT
-    M->>DB: persist idempotency row
-    M-->>C: 201 { data }
-  end
+  C->>W: HTTP /api/v1/...
+  W->>W: secureHeaders, cors, requestId, createDb
+  W->>A: Bearer token
+  A->>D: load user, membership, staff, subscription
+  A-->>W: ctx
+  W->>Z: validate body/query
+  Z->>R: business call (organizationId)
+  R->>D: Drizzle query
+  R-->>Z: rows
+  Z-->>C: { data, requestId }
 ```
 
 ### 5.3 Sale → recipe explosion → stock movement
 
 ```mermaid
-sequenceDiagram
-  participant POS as sales.service
-  participant P as products + recipe_lines
-  participant B as inventory_balances
-  participant L as stock_movements
-
-  POS->>P: load products + BOM for item.productIds
-  loop tiap sale line
-    alt kind = made_to_order OR pre_order
-      loop tiap recipe line
-        POS->>B: lock (warehouseId, ingredient)
-        POS->>B: available = qtyOnHand - qtyReserved
-        alt available < recipeQty * soldQty
-          POS-->>POS: rollback INSUFFICIENT_STOCK
-        else
-          POS->>B: qtyOnHand -= need
-          POS->>L: SALE_OUT qty=need unitCost=avgUnitCost
-        end
-      end
-    else kind = finished_good
-      POS->>B: lock finished good SKU
-      POS->>B: qtyOnHand -= soldQty
-      POS->>L: SALE_OUT on product
-    end
-    POS->>POS: snapshot unitCogsIdr on sale_item
-  end
-  POS->>POS: sale.cogsIdr = Σ line cogs
+flowchart TD
+  S["POST /api/v1/pos/sales"] --> I["requireIdempotencyKey"]
+  I --> V["posSaleSchema.parse"]
+  V --> L["salesService.createSale"]
+  L --> P["load products + recipe_lines"]
+  P --> K{"kind?"}
+  K -->|made_to_order / pre_order| M["kurangi ingredient per resep"]
+  K -->|finished_good| F["kurangi finished_good qty"]
+  M --> B["db.batch(): insert sales + sale_items + inventory_balances + stock_movements + shift summary"]
+  F --> B
+  B --> N["generateDocumentNo → INV/YYYYMMDD/NNN"]
+  N --> O["simpan response idempotency"]
+  O --> C["201 { data, requestId }"]
 ```
 
 ### 5.4 ER diagram (inti)
 
 ```mermaid
 erDiagram
-  organizations ||--o{ outlets : has
   organizations ||--o{ organization_members : has
-  organizations ||--o{ subscriptions : has
-  users ||--o{ organization_members : joins
-  outlets ||--o{ warehouses : has
-  outlets ||--o{ sales : has
-  outlets ||--o{ staff : has
+  organizations ||--o{ outlets : has
+  organizations ||--o{ suppliers : has
   organizations ||--o{ ingredients : has
   organizations ||--o{ products : has
+  organizations ||--|| subscriptions : has
+  outlets ||--o{ warehouses : has
   products ||--o{ recipe_lines : has
-  warehouses ||--o{ inventory_balances : has
-  inventory_balances ||--o{ stock_movements : ledgers
-  sales ||--o{ sale_items : has
-  organizations ||--o{ suppliers : has
-  outlets ||--o{ expenses : has
-  outlets ||--o{ cash_shifts : has
-  warehouses ||--o{ stock_transfers_from : from
-  warehouses ||--o{ stock_transfers_to : to
-
-  organizations {
-    uuid id PK
-    text name
-  }
-  users {
-    uuid id PK
-    text email
-  }
-  outlets {
-    uuid id PK
-    uuid organization_id FK
-  }
-  ingredients {
-    uuid id PK
-    uuid organization_id FK
-    text sku
-  }
-  products {
-    uuid id PK
-    uuid organization_id FK
-    text sku
-  }
-  inventory_balances {
-    uuid id PK
-    uuid warehouse_id FK
-    text item_type
-    uuid item_id
-    numeric qty_on_hand
-    numeric avg_unit_cost
-  }
-  sales {
-    uuid id PK
-    text no_nota
-    bigint total_idr
-  }
+  warehouses ||--o{ inventory_balances : stores
+  warehouses ||--o{ stock_movements : logs
+  sales ||--o{ sale_items : contains
+  outlets ||--o{ sales : records
+  outlets ||--o{ cash_shifts : opens
+  staff ||--o{ cash_shifts : operates
+  staff ||--o{ payroll_stubs : paid
+  stock_transfers ||--o{ stock_transfer_lines : contains
 ```
 
 ---
 
-## 6. Data model (Drizzle-style)
+## 6. Data model (Drizzle SQLite)
 
-Konvensi: tabel `snake_case` jamak; kolom `snake_case`; PK `uuid` default `gen_random_uuid()`; timestamps `timestamptz` `created_at`/`updated_at`; soft delete `deleted_at` hanya pada master (ingredients, products, staff, suppliers, outlets). Ledger **tanpa** delete.
+Total **34 tabel** di migrasi `drizzle/migrations/0000_whole_red_wolf.sql`, dikelompokkan per file schema:
 
-Money totals: `bigint` (rupiah utuh). Qty & unit cost: `numeric(14, 4)`.
+| File | Jumlah | Tabel |
+|---|---:|---|
+| `identity.ts` | 11 | `users`, `organizations`, `organization_members`, `outlets`, `warehouses`, `subscriptions`, `notification_preferences`, `refresh_tokens`, `email_otps`, `password_reset_tokens`, `registrations` |
+| `catalog.ts` | 4 | `suppliers`, `ingredients`, `products`, `recipe_lines` |
+| `inventory.ts` | 6 | `inventory_balances`, `stock_movements`, `stock_transfers`, `stock_transfer_lines`, `stock_opnames`, `waste_logs` |
+| `sales.ts` | 2 | `sales`, `sale_items` |
+| `staff.ts` | 3 | `staff`, `cash_shifts`, `payroll_stubs` |
+| `expenses.ts` | 1 | `expenses` |
+| `ops.ts` | 5 | `idempotency_keys`, `audit_logs`, `export_jobs`, `daily_metrics`, `document_counters` |
+| `ai.ts` | 2 | `ai_conversations`, `ai_messages` |
 
-File `src/db/schema/enums.ts` — PostgreSQL enums:
+### 6.1 Konvensi SQLite/Drizzle
+
+- Nama tabel `snake_case` jamak; kolom `snake_case`.
+- PK `text('id').primaryKey().$defaultFn(() => crypto.randomUUID())`.
+- Timestamp `integer(..., { mode: 'timestamp_ms' })`; tanggal bisnis (`date`, `joined_on`, `period_start`) disimpan sebagai `text` `YYYY-MM-DD`.
+- Uang total → `integer` (rupiah utuh). Qty, unit cost, avg cost, rating, min stock → `real`.
+- Boolean → `integer(..., { mode: 'boolean' })`.
+- JSON → `text(..., { mode: 'json' }).$type<...>()`.
+- Soft delete `deleted_at` hanya pada master (`outlets`, `suppliers`, `ingredients`, `products`, `staff`, `ai_conversations`). Ledger **tanpa** delete.
+- Enum disimpan sebagai `text` dengan `{ enum: ... }`; nilai enum kanonik ada di `src/db/schema/enums.ts`.
+
+### 6.2 Enums kanonik
+
+`src/db/schema/enums.ts`:
 
 ```ts
-import { pgEnum } from 'drizzle-orm/pg-core';
-
-export const userStatusEnum = pgEnum('user_status', ['pending', 'active', 'disabled']);
-export const planCodeEnum = pgEnum('plan_code', ['free_trial', 'starter', 'growth', 'pro', 'business']);
-export const subscriptionStatusEnum = pgEnum('subscription_status', ['trialing', 'active', 'expired']);
-export const registerBusinessTypeEnum = pgEnum('register_business_type', ['restaurant', 'retail', 'service']);
-export const outletBusinessTypeEnum = pgEnum('outlet_business_type', [
+export const userStatusEnum = ['pending', 'active', 'disabled'] as const;
+export const planCodeEnum = ['free_trial', 'starter', 'growth', 'pro', 'business'] as const;
+export const subscriptionStatusEnum = ['trialing', 'active', 'expired'] as const;
+export const registerBusinessTypeEnum = ['restaurant', 'retail', 'service'] as const;
+export const outletBusinessTypeEnum = [
   'coffee_bakery', 'restaurant', 'warung', 'retail', 'catering', 'food_manufacture',
-]);
-export const orgRoleEnum = pgEnum('org_role', ['owner', 'admin', 'staff']);
-export const staffRoleEnum = pgEnum('staff_role', [
+] as const;
+export const orgRoleEnum = ['owner', 'admin', 'staff'] as const;
+export const staffRoleEnum = [
   'store_manager', 'head_barista', 'barista', 'cashier', 'cook', 'helper',
-]);
-export const employmentTypeEnum = pgEnum('employment_type', ['full_time', 'part_time', 'contract']);
-export const ingredientCategoryEnum = pgEnum('ingredient_category', [
+] as const;
+export const employmentTypeEnum = ['full_time', 'part_time', 'contract'] as const;
+export const ingredientCategoryEnum = [
   'dairy', 'coffee_bean', 'syrup', 'packaging', 'flavor_powder', 'other',
-]);
-export const productKindEnum = pgEnum('product_kind', ['made_to_order', 'finished_good', 'pre_order']);
-export const stockItemTypeEnum = pgEnum('stock_item_type', ['ingredient', 'finished_good']);
-export const movementTypeEnum = pgEnum('movement_type', [
+] as const;
+export const productKindEnum = ['made_to_order', 'finished_good', 'pre_order'] as const;
+export const stockItemTypeEnum = ['ingredient', 'finished_good'] as const;
+export const movementTypeEnum = [
   'purchase_in', 'adjustment_in', 'adjustment_out', 'sale_out', 'sale_void_in',
   'transfer_out', 'transfer_in', 'opname', 'waste_out',
-]);
-export const transferStatusEnum = pgEnum('transfer_status', ['in_transit', 'completed', 'cancelled']);
-export const opnameStatusEnum = pgEnum('opname_status', ['pending_review', 'approved', 'rejected']);
-export const wasteReasonEnum = pgEnum('waste_reason', ['expired', 'damaged', 'trial_fail', 'lost']);
-export const orderTypeEnum = pgEnum('order_type', ['dine_in', 'takeaway', 'delivery']);
-export const paymentMethodEnum = pgEnum('payment_method', ['qris', 'cash', 'debit', 'bank_transfer']);
-export const saleStatusEnum = pgEnum('sale_status', ['paid', 'pending', 'cancelled']);
-export const expenseCategoryEnum = pgEnum('expense_category', [
-  'raw_material', 'packaging', 'operational', 'salary', 'utilities', 'equipment', 'transport', 'other',
-]);
-export const payStatusEnum = pgEnum('pay_status', ['paid', 'unpaid', 'credit']);
-export const shiftNameEnum = pgEnum('shift_name', ['morning', 'evening']);
-export const shiftStatusEnum = pgEnum('shift_status', ['open', 'balanced', 'variance']);
-export const uomEnum = pgEnum('uom', [
+] as const;
+export const transferStatusEnum = ['in_transit', 'completed', 'cancelled'] as const;
+export const opnameStatusEnum = ['pending_review', 'approved', 'rejected'] as const;
+export const wasteReasonEnum = ['expired', 'damaged', 'trial_fail', 'lost'] as const;
+export const orderTypeEnum = ['dine_in', 'takeaway', 'delivery'] as const;
+export const paymentMethodEnum = ['qris', 'cash', 'debit', 'bank_transfer'] as const;
+export const saleStatusEnum = ['paid', 'pending', 'cancelled'] as const;
+export const expenseCategoryEnum = [
+  'raw_material', 'packaging', 'operational', 'salary', 'utilities',
+  'equipment', 'transport', 'other',
+] as const;
+export const payStatusEnum = ['paid', 'unpaid', 'credit'] as const;
+export const shiftNameEnum = ['morning', 'evening'] as const;
+export const shiftStatusEnum = ['open', 'balanced', 'variance'] as const;
+export const uomEnum = [
   'ml', 'gram', 'kg', 'pcs', 'liter', 'botol', 'karton', 'pouch', 'pack', 'orang', 'bulan',
-]);
-export const recipeComponentTypeEnum = pgEnum('recipe_component_type', ['ingredient', 'product']);
-export const otpPurposeEnum = pgEnum('otp_purpose', ['register', 'email_change']);
+] as const;
+export const recipeComponentTypeEnum = ['ingredient', 'product'] as const;
+export const otpPurposeEnum = ['register', 'email_change'] as const;
 ```
 
-`uom` sebagai enum memudahkan validasi; jika FE kirim satuan baru, tambah migrasi (jangan `text` liar di v1).
+### 6.3 Identity (11 tabel)
 
-### 6.1 Identity
+- **users** — `full_name`, `email` (unique), `phone`, `password_hash` (PBKDF2), `avatar_url`, `job_title`, `status` (`pending|active|disabled`), `email_verified_at`.
+- **organizations** — `name`, `country`, `province`, `city`, `register_business_type`, `accepted_terms_at`.
+- **organization_members** — `organization_id`, `user_id`, `org_role` (`owner|admin|staff`), `default_outlet_id`; unique `(organization_id, user_id)`.
+- **outlets** — `organization_id`, `name`, `business_type`, `address`, `city`, `phone`, `is_active`, `deleted_at`.
+- **warehouses** — `organization_id`, `outlet_id`, `name`, `code`, `is_default`; unique `(organization_id, outlet_id, code)`.
+- **subscriptions** — `organization_id` (unique), `plan_code`, `status`, `trial_ends_at`, `current_period_end`, `outlet_limit`.
+- **notification_preferences** — `user_id` (PK), `low_stock`, `daily_report`, `new_transaction`, `unpaid_reminder`.
+- **refresh_tokens** — `user_id`, `organization_id`, `token_hash` (unique), `expires_at`, `revoked_at`, `user_agent`, `ip`, `last_used_at`.
+- **email_otps** — `email`, `user_id?`, `purpose`, `code_hash`, `attempts`, `max_attempts`, `locked_until`, `expires_at`, `consumed_at`, `last_sent_at`.
+- **password_reset_tokens** — `user_id`, `token_hash` (unique), `expires_at`, `consumed_at`.
+- **registrations** — `user_id`, `onboarding_token_hash`, `onboarding_expires_at`, `completed_at`.
 
-```ts
-import { pgTable, uuid, text, timestamp, boolean, bigint, integer, uniqueIndex, index } from 'drizzle-orm/pg-core';
+### 6.4 Catalog (4 tabel)
 
-export const users = pgTable('users', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  fullName: text('full_name').notNull(),
-  email: text('email').notNull(),
-  phone: text('phone').notNull(),
-  passwordHash: text('password_hash').notNull(),
-  avatarUrl: text('avatar_url'),
-  jobTitle: text('job_title'),
-  status: userStatusEnum('status').notNull().default('pending'),
-  emailVerifiedAt: timestamp('email_verified_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('users_email_uidx').on(t.email),
-]);
+- **suppliers** — `organization_id`, `name`, `phone`, `email`, `notes`, `is_active`, `deleted_at`.
+- **ingredients** — `organization_id`, `sku`, `name`, `category`, `uom`, `purchase_price_idr` (integer, pembulatan UI), `last_purchase_unit_cost` (real presisi), `min_stock` (real), `lead_time_days`, `supplier_id`, `supplier_name`, `is_active`, `deleted_at`; unique `(organization_id, sku)`.
+- **products** — `organization_id`, `sku`, `name`, `category`, `selling_price_idr`, `kind` (`made_to_order|finished_good|pre_order`), `is_active`, `deleted_at`; unique `(organization_id, sku)`.
+- **recipe_lines** — `organization_id`, `product_id`, `component_type` (`ingredient|product`), `component_id`, `qty` (real), `sort_order`; unique `(product_id, component_type, component_id)`.
 
-export const organizations = pgTable('organizations', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  name: text('name').notNull(),
-  country: text('country').notNull().default('Indonesia'),
-  province: text('province').notNull(),
-  city: text('city').notNull(),
-  registerBusinessType: registerBusinessTypeEnum('register_business_type').notNull(),
-  acceptedTermsAt: timestamp('accepted_terms_at', { withTimezone: true }).notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+Catatan harga: `purchase_price_idr` integer per 1 UOM dasar adalah pembulatan untuk UI; HPP memakai `last_purchase_unit_cost` / `inventory_balances.avg_unit_cost` yang bertipe `real`.
 
-export const organizationMembers = pgTable('organization_members', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  userId: uuid('user_id').notNull().references(() => users.id),
-  orgRole: orgRoleEnum('org_role').notNull(),
-  defaultOutletId: uuid('default_outlet_id'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('org_members_org_user_uidx').on(t.organizationId, t.userId),
-  index('org_members_user_idx').on(t.userId),
-]);
+### 6.5 Inventory (6 tabel)
 
-export const outlets = pgTable('outlets', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  name: text('name').notNull(),
-  businessType: outletBusinessTypeEnum('business_type').notNull().default('coffee_bakery'),
-  address: text('address'),
-  city: text('city'),
-  phone: text('phone'),
-  isActive: boolean('is_active').notNull().default(true),
-  deletedAt: timestamp('deleted_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('outlets_org_idx').on(t.organizationId),
-]);
+- **inventory_balances** — `organization_id`, `outlet_id`, `warehouse_id`, `item_type`, `item_id`, `qty_on_hand` (real), `qty_reserved` (real), `avg_unit_cost` (real); unique `(warehouse_id, item_type, item_id)`; CHECK `qty_on_hand >= 0`, `qty_reserved >= 0`, `qty_on_hand >= qty_reserved`.
+- **stock_movements** — append-only: `organization_id`, `outlet_id`, `warehouse_id`, `item_type`, `item_id`, `type`, `qty` (signed), `unit_cost`, `amount_idr`, `ref_type`, `ref_id`, `notes`, `actor_user_id`, `occurred_at`.
+- **stock_transfers** — `no_transfer`, `from_warehouse_id`, `to_warehouse_id`, `status`, `actor_user_id`, `notes`, `completed_at`, `cancelled_at`; unique `(organization_id, no_transfer)`.
+- **stock_transfer_lines** — `transfer_id`, `item_type`, `item_id`, `qty`, `uom`, `unit_cost`.
+- **stock_opnames** — `outlet_id`, `warehouse_id`, `item_type`, `item_id`, `system_qty`, `physical_qty`, `variance_qty`, `uom`, `notes`, `status`, `actor_user_id`, `approved_by_user_id`, `decided_at`.
+- **waste_logs** — `outlet_id`, `warehouse_id`, `item_type`, `item_id`, `qty`, `uom`, `reason`, `loss_idr`, `actor_user_id`.
 
-export const warehouses = pgTable('warehouses', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  name: text('name').notNull(),
-  code: text('code').notNull(),
-  isDefault: boolean('is_default').notNull().default(false),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('warehouses_org_outlet_code_uidx').on(t.organizationId, t.outletId, t.code),
-  index('warehouses_outlet_idx').on(t.outletId),
-]);
+### 6.6 Sales (2 tabel)
 
-export const subscriptions = pgTable('subscriptions', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  planCode: planCodeEnum('plan_code').notNull(),
-  status: subscriptionStatusEnum('status').notNull(),
-  trialEndsAt: timestamp('trial_ends_at', { withTimezone: true }),
-  currentPeriodEnd: timestamp('current_period_end', { withTimezone: true }),
-  outletLimit: integer('outlet_limit').notNull().default(1),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('subscriptions_org_uidx').on(t.organizationId),
-]);
+- **sales** — `organization_id`, `outlet_id`, `warehouse_id`, `no_nota`, `sold_at`, `cashier_user_id`, `cashier_staff_id?`, `cash_shift_id?`, `order_type`, `payment_method`, `customer_name`, `subtotal_idr`, `discount_idr`, `tax_idr`, `total_idr`, `cogs_idr`, `status`, `cancelled_at`, `cancelled_by_user_id`; unique `(organization_id, outlet_id, no_nota)`.
+- **sale_items** — `sale_id`, `product_id`, `name_snapshot`, `qty` (real), `unit_price_idr`, `line_total_idr`, `unit_cogs_idr`, `line_cogs_idr`.
 
-export const notificationPreferences = pgTable('notification_preferences', {
-  userId: uuid('user_id').primaryKey().references(() => users.id),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  lowStock: boolean('low_stock').notNull().default(true),
-  dailyReport: boolean('daily_report').notNull().default(true),
-  newTransaction: boolean('new_transaction').notNull().default(false),
-  unpaidReminder: boolean('unpaid_reminder').notNull().default(true),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+Tidak ada kolom `amount_received_idr` atau `change_idr` di server; uang diterima/kembalian adalah urusan klien/struk dan tidak dipersistensi.
 
-export const refreshTokens = pgTable('refresh_tokens', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  userId: uuid('user_id').notNull().references(() => users.id),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  tokenHash: text('token_hash').notNull(),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-  revokedAt: timestamp('revoked_at', { withTimezone: true }),
-  userAgent: text('user_agent'),
-  ip: text('ip'),
-  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('refresh_tokens_hash_uidx').on(t.tokenHash),
-  index('refresh_tokens_user_idx').on(t.userId),
-]);
+### 6.7 Expenses (1 tabel)
 
-export const emailOtps = pgTable('email_otps', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  email: text('email').notNull(),
-  userId: uuid('user_id').references(() => users.id),
-  purpose: otpPurposeEnum('purpose').notNull(),
-  codeHash: text('code_hash').notNull(),
-  attempts: integer('attempts').notNull().default(0),
-  maxAttempts: integer('max_attempts').notNull().default(5),
-  lockedUntil: timestamp('locked_until', { withTimezone: true }),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-  consumedAt: timestamp('consumed_at', { withTimezone: true }),
-  lastSentAt: timestamp('last_sent_at', { withTimezone: true }).notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('email_otps_email_purpose_idx').on(t.email, t.purpose),
-]);
+- **expenses** — `outlet_id`, `date` (text), `name`, `category`, `qty`, `uom`, `unit_price_idr`, `total_idr`, `supplier_id?`, `supplier_name?`, `payment_method`, `pay_status`, `notes`, `counted_in_cogs`, `input_method`, `receipt_image_url`, `receipt_confidence`, `receipt_number`.
 
-export const passwordResetTokens = pgTable('password_reset_tokens', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  userId: uuid('user_id').notNull().references(() => users.id),
-  tokenHash: text('token_hash').notNull(),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-  consumedAt: timestamp('consumed_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('password_reset_hash_uidx').on(t.tokenHash),
-]);
+### 6.8 Staff (3 tabel)
 
-export const registrations = pgTable('registrations', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  userId: uuid('user_id').notNull().references(() => users.id),
-  onboardingTokenHash: text('onboarding_token_hash'),
-  onboardingExpiresAt: timestamp('onboarding_expires_at', { withTimezone: true }),
-  completedAt: timestamp('completed_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
-```
+- **staff** — `outlet_id`, `user_id?`, `name`, `staff_role`, `phone`, `email`, `employment_type`, `joined_on`, `base_salary_idr`, `allowance_idr`, `current_shift_label`, `rating_score`, `is_active`, `deleted_at`.
+- **cash_shifts** — `outlet_id`, `staff_id`, `opened_by_user_id`, `shift_name`, `starting_cash_idr`, `cash_sales_idr`, `qris_sales_idr`, `actual_physical_cash_idr`, `difference_idr`, `notes`, `status`, `opened_at`, `closed_at`.
+- **payroll_stubs** — `outlet_id`, `staff_id`, `period_start`, `period_end`, `base_salary_idr`, `bonus_idr`, `deductions_idr`, `total_net_idr`, `notes`.
 
-### 6.2 Catalog
+### 6.9 Ops (5 tabel)
 
-```ts
-import { numeric } from 'drizzle-orm/pg-core';
+- **idempotency_keys** — `organization_id`, `user_id`, `method`, `path`, `key`, `request_hash`, `response_status`, `response_body`, `expires_at`; unique `(organization_id, user_id, method, path, key)`.
+- **audit_logs** — `organization_id`, `actor_user_id`, `action`, `entity`, `entity_id`, `metadata` (json), `ip`, `request_id`.
+- **export_jobs** — `organization_id`, `user_id`, `type`, `status`, `params` (json), `file_path`, `error`, `finished_at`.
+- **daily_metrics** — `organization_id`, `outlet_id`, `date`, `omset_net_idr`, `omset_gross_idr`, `cogs_idr`, `opex_idr`, `waste_idr`, `trx_count`; unique `(outlet_id, date)`.
+- **document_counters** — `organization_id`, `outlet_id`, `kind`, `yyyymmdd`, `last_value`; unique `(organization_id, outlet_id, kind, yyyymmdd)`.
 
-export const suppliers = pgTable('suppliers', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  name: text('name').notNull(),
-  phone: text('phone'),
-  email: text('email'),
-  notes: text('notes'),
-  isActive: boolean('is_active').notNull().default(true),
-  deletedAt: timestamp('deleted_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('suppliers_org_idx').on(t.organizationId),
-]);
+### 6.10 AI (2 tabel)
 
-export const ingredients = pgTable('ingredients', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  sku: text('sku').notNull(),
-  name: text('name').notNull(),
-  category: ingredientCategoryEnum('category').notNull(),
-  uom: uomEnum('uom').notNull(),
-  purchasePriceIdr: bigint('purchase_price_idr', { mode: 'number' }).notNull(),
-  minStock: numeric('min_stock', { precision: 14, scale: 4 }).notNull().default('0'),
-  leadTimeDays: integer('lead_time_days').notNull().default(3),
-  supplierId: uuid('supplier_id').references(() => suppliers.id),
-  supplierName: text('supplier_name'),
-  isActive: boolean('is_active').notNull().default(true),
-  deletedAt: timestamp('deleted_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('ingredients_org_sku_uidx').on(t.organizationId, t.sku),
-  index('ingredients_org_name_idx').on(t.organizationId, t.name),
-]);
-
-export const products = pgTable('products', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  sku: text('sku').notNull(),
-  name: text('name').notNull(),
-  category: text('category').notNull(),
-  sellingPriceIdr: bigint('selling_price_idr', { mode: 'number' }).notNull(),
-  kind: productKindEnum('kind').notNull().default('made_to_order'),
-  isActive: boolean('is_active').notNull().default(true),
-  deletedAt: timestamp('deleted_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('products_org_sku_uidx').on(t.organizationId, t.sku),
-]);
-
-export const recipeLines = pgTable('recipe_lines', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  productId: uuid('product_id').notNull().references(() => products.id),
-  componentType: recipeComponentTypeEnum('component_type').notNull(),
-  componentId: uuid('component_id').notNull(),
-  qty: numeric('qty', { precision: 14, scale: 4 }).notNull(),
-  sortOrder: integer('sort_order').notNull().default(0),
-}, (t) => [
-  index('recipe_lines_product_idx').on(t.productId),
-  uniqueIndex('recipe_lines_product_component_uidx').on(t.productId, t.componentType, t.componentId),
-]);
-```
-
-`purchase_price_idr` = harga beli per **1 unit `uom`**. Jika UI mock menampilkan susu Rp 18.500 / liter tetapi `uom=ml`, seed harus `purchasePriceIdr = 19` (pembulatan) **atau** `uom=liter` dan resep memakai pecahan liter. **Keputusan:** simpan UOM dasar yang dipakai resep (ml/gram/pcs). Harga per ml susu = `numeric` avg cost, bukan bigint. Field `purchasePriceIdr` adalah **harga referensi pembelian terakhir dalam rupiah per UOM dasar, dibulatkan**; avg cost yang dipakai HPP ada di `inventory_balances.avg_unit_cost` (numeric). Saat create bahan tanpa stok, `avg_unit_cost` awal = `purchasePriceIdr` (cast numeric).
-
-Untuk kasus 18500/L dengan uom ml: seed `purchasePriceIdr=19` **salah**. Lebih tepat: izinkan `purchasePriceIdr` bigint hanya untuk harga beli **kemasan** dan simpan `purchaseQty`? PRD Q6: unit cost numeric. Maka **tambah** `last_purchase_unit_cost numeric(14,4)` di ingredients; `purchasePriceIdr` di API response untuk UI master = `Math.round(lastPurchaseUnitCost)` jika UI integer, **atau** expose `purchaseUnitCost` numeric di API dan FE format. **Canonical API:** `purchaseUnitCost: number` (float JSON dari numeric) + `purchasePriceIdr` integer = `Math.round(purchaseUnitCost)` untuk kartu yang butuh Rp utuh. Form bahan UI integer → kasir UMKM; HPP resep tetap numeric.
-
-### 6.3 Inventory
-
-```ts
-export const inventoryBalances = pgTable('inventory_balances', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  warehouseId: uuid('warehouse_id').notNull().references(() => warehouses.id),
-  itemType: stockItemTypeEnum('item_type').notNull(),
-  itemId: uuid('item_id').notNull(),
-  qtyOnHand: numeric('qty_on_hand', { precision: 14, scale: 4 }).notNull().default('0'),
-  qtyReserved: numeric('qty_reserved', { precision: 14, scale: 4 }).notNull().default('0'),
-  avgUnitCost: numeric('avg_unit_cost', { precision: 14, scale: 4 }).notNull().default('0'),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('inv_bal_wh_item_uidx').on(t.warehouseId, t.itemType, t.itemId),
-  index('inv_bal_org_outlet_idx').on(t.organizationId, t.outletId),
-]);
-
-export const stockMovements = pgTable('stock_movements', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  warehouseId: uuid('warehouse_id').notNull().references(() => warehouses.id),
-  itemType: stockItemTypeEnum('item_type').notNull(),
-  itemId: uuid('item_id').notNull(),
-  type: movementTypeEnum('type').notNull(),
-  qty: numeric('qty', { precision: 14, scale: 4 }).notNull(), // signed: IN +, OUT -
-  unitCost: numeric('unit_cost', { precision: 14, scale: 4 }).notNull(),
-  amountIdr: bigint('amount_idr', { mode: 'number' }).notNull(), // round(abs(qty)*unitCost)
-  refType: text('ref_type').notNull(), // sale | transfer | opname | waste | adjustment
-  refId: uuid('ref_id').notNull(),
-  notes: text('notes'),
-  actorUserId: uuid('actor_user_id').notNull().references(() => users.id),
-  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('stock_movements_org_time_idx').on(t.organizationId, t.occurredAt),
-  index('stock_movements_item_time_idx').on(t.organizationId, t.itemType, t.itemId, t.occurredAt),
-  index('stock_movements_ref_idx').on(t.refType, t.refId),
-  index('stock_movements_wh_idx').on(t.warehouseId, t.occurredAt),
-]);
-
-export const stockTransfers = pgTable('stock_transfers', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  noTransfer: text('no_transfer').notNull(),
-  fromWarehouseId: uuid('from_warehouse_id').notNull().references(() => warehouses.id),
-  toWarehouseId: uuid('to_warehouse_id').notNull().references(() => warehouses.id),
-  status: transferStatusEnum('status').notNull().default('in_transit'),
-  actorUserId: uuid('actor_user_id').notNull().references(() => users.id),
-  notes: text('notes'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  completedAt: timestamp('completed_at', { withTimezone: true }),
-  cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
-}, (t) => [
-  uniqueIndex('stock_transfers_org_no_uidx').on(t.organizationId, t.noTransfer),
-  index('stock_transfers_org_idx').on(t.organizationId, t.createdAt),
-]);
-
-export const stockTransferLines = pgTable('stock_transfer_lines', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  transferId: uuid('transfer_id').notNull().references(() => stockTransfers.id),
-  itemType: stockItemTypeEnum('item_type').notNull(),
-  itemId: uuid('item_id').notNull(),
-  qty: numeric('qty', { precision: 14, scale: 4 }).notNull(),
-  uom: uomEnum('uom').notNull(),
-  unitCost: numeric('unit_cost', { precision: 14, scale: 4 }).notNull(),
-});
-
-export const stockOpnames = pgTable('stock_opnames', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  warehouseId: uuid('warehouse_id').notNull().references(() => warehouses.id),
-  itemType: stockItemTypeEnum('item_type').notNull(),
-  itemId: uuid('item_id').notNull(),
-  systemQty: numeric('system_qty', { precision: 14, scale: 4 }).notNull(),
-  physicalQty: numeric('physical_qty', { precision: 14, scale: 4 }).notNull(),
-  varianceQty: numeric('variance_qty', { precision: 14, scale: 4 }).notNull(),
-  uom: uomEnum('uom').notNull(),
-  notes: text('notes'),
-  status: opnameStatusEnum('status').notNull().default('pending_review'),
-  actorUserId: uuid('actor_user_id').notNull().references(() => users.id),
-  approvedByUserId: uuid('approved_by_user_id').references(() => users.id),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  decidedAt: timestamp('decided_at', { withTimezone: true }),
-}, (t) => [
-  index('stock_opnames_org_idx').on(t.organizationId, t.createdAt),
-]);
-
-export const wasteLogs = pgTable('waste_logs', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  warehouseId: uuid('warehouse_id').notNull().references(() => warehouses.id),
-  itemType: stockItemTypeEnum('item_type').notNull(),
-  itemId: uuid('item_id').notNull(),
-  qty: numeric('qty', { precision: 14, scale: 4 }).notNull(),
-  uom: uomEnum('uom').notNull(),
-  reason: wasteReasonEnum('reason').notNull(),
-  lossIdr: bigint('loss_idr', { mode: 'number' }).notNull(),
-  actorUserId: uuid('actor_user_id').notNull().references(() => users.id),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('waste_logs_org_time_idx').on(t.organizationId, t.createdAt),
-]);
-```
-
-Constraint aplikasi: `qty_on_hand >= 0`, `qty_reserved >= 0`, `qty_on_hand >= qty_reserved`. Enforce di service + `CHECK` SQL.
-
-### 6.4 Sales, expenses, staff, AI, ops
-
-```ts
-export const sales = pgTable('sales', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  warehouseId: uuid('warehouse_id').notNull().references(() => warehouses.id),
-  noNota: text('no_nota').notNull(),
-  soldAt: timestamp('sold_at', { withTimezone: true }).notNull().defaultNow(),
-  cashierUserId: uuid('cashier_user_id').notNull().references(() => users.id),
-  cashierStaffId: uuid('cashier_staff_id').references(() => staff.id),
-  cashShiftId: uuid('cash_shift_id').references(() => cashShifts.id),
-  orderType: orderTypeEnum('order_type').notNull(),
-  paymentMethod: paymentMethodEnum('payment_method').notNull(),
-  customerName: text('customer_name'),
-  subtotalIdr: bigint('subtotal_idr', { mode: 'number' }).notNull(),
-  discountIdr: bigint('discount_idr', { mode: 'number' }).notNull().default(0),
-  taxIdr: bigint('tax_idr', { mode: 'number' }).notNull().default(0),
-  totalIdr: bigint('total_idr', { mode: 'number' }).notNull(),
-  cogsIdr: bigint('cogs_idr', { mode: 'number' }).notNull().default(0),
-  status: saleStatusEnum('status').notNull().default('paid'),
-  cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
-  cancelledByUserId: uuid('cancelled_by_user_id').references(() => users.id),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('sales_org_outlet_nota_uidx').on(t.organizationId, t.outletId, t.noNota),
-  index('sales_outlet_sold_at_idx').on(t.outletId, t.soldAt),
-  index('sales_org_sold_at_idx').on(t.organizationId, t.soldAt),
-]);
-
-export const saleItems = pgTable('sale_items', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  saleId: uuid('sale_id').notNull().references(() => sales.id),
-  productId: uuid('product_id').notNull().references(() => products.id),
-  nameSnapshot: text('name_snapshot').notNull(),
-  qty: numeric('qty', { precision: 14, scale: 4 }).notNull(),
-  unitPriceIdr: bigint('unit_price_idr', { mode: 'number' }).notNull(),
-  lineTotalIdr: bigint('line_total_idr', { mode: 'number' }).notNull(),
-  unitCogsIdr: bigint('unit_cogs_idr', { mode: 'number' }).notNull().default(0),
-  lineCogsIdr: bigint('line_cogs_idr', { mode: 'number' }).notNull().default(0),
-});
-
-export const expenses = pgTable('expenses', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  date: text('date').notNull(), // YYYY-MM-DD di kalender WITA
-  name: text('name').notNull(),
-  category: expenseCategoryEnum('category').notNull(),
-  qty: numeric('qty', { precision: 14, scale: 4 }).notNull(),
-  uom: uomEnum('uom').notNull(),
-  unitPriceIdr: bigint('unit_price_idr', { mode: 'number' }).notNull(),
-  totalIdr: bigint('total_idr', { mode: 'number' }).notNull(),
-  supplierId: uuid('supplier_id').references(() => suppliers.id),
-  supplierName: text('supplier_name'),
-  paymentMethod: paymentMethodEnum('payment_method').notNull(),
-  payStatus: payStatusEnum('pay_status').notNull(),
-  notes: text('notes'),
-  countedInCogs: boolean('counted_in_cogs').notNull().default(false),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('expenses_outlet_date_idx').on(t.outletId, t.date),
-  index('expenses_org_date_idx').on(t.organizationId, t.date),
-]);
-
-export const staff = pgTable('staff', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  userId: uuid('user_id').references(() => users.id),
-  name: text('name').notNull(),
-  staffRole: staffRoleEnum('staff_role').notNull(),
-  phone: text('phone').notNull(),
-  email: text('email'),
-  employmentType: employmentTypeEnum('employment_type').notNull(),
-  joinedOn: text('joined_on').notNull(), // YYYY-MM-DD WITA
-  baseSalaryIdr: bigint('base_salary_idr', { mode: 'number' }).notNull().default(0),
-  allowanceIdr: bigint('allowance_idr', { mode: 'number' }).notNull().default(0),
-  currentShiftLabel: text('current_shift_label'),
-  ratingScore: numeric('rating_score', { precision: 3, scale: 1 }).notNull().default('5.0'),
-  isActive: boolean('is_active').notNull().default(true),
-  deletedAt: timestamp('deleted_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('staff_org_outlet_idx').on(t.organizationId, t.outletId),
-]);
-
-export const cashShifts = pgTable('cash_shifts', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  outletId: uuid('outlet_id').notNull().references(() => outlets.id),
-  staffId: uuid('staff_id').notNull().references(() => staff.id),
-  openedByUserId: uuid('opened_by_user_id').notNull().references(() => users.id),
-  shiftName: shiftNameEnum('shift_name').notNull(),
-  startingCashIdr: bigint('starting_cash_idr', { mode: 'number' }).notNull(),
-  cashSalesIdr: bigint('cash_sales_idr', { mode: 'number' }).notNull().default(0),
-  qrisSalesIdr: bigint('qris_sales_idr', { mode: 'number' }).notNull().default(0),
-  actualPhysicalCashIdr: bigint('actual_physical_cash_idr', { mode: 'number' }),
-  differenceIdr: bigint('difference_idr', { mode: 'number' }),
-  notes: text('notes'),
-  status: shiftStatusEnum('status').notNull().default('open'),
-  openedAt: timestamp('opened_at', { withTimezone: true }).notNull().defaultNow(),
-  closedAt: timestamp('closed_at', { withTimezone: true }),
-}, (t) => [
-  index('cash_shifts_outlet_open_idx').on(t.outletId, t.status),
-]);
-
-export const aiConversations = pgTable('ai_conversations', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  userId: uuid('user_id').notNull().references(() => users.id),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
-
-export const aiMessages = pgTable('ai_messages', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull().references(() => organizations.id),
-  conversationId: uuid('conversation_id').notNull().references(() => aiConversations.id),
-  role: text('role').notNull(), // user | assistant
-  text: text('text').notNull(),
-  suggestions: text('suggestions'), // JSON array string, atau jsonb
-  clientMessageId: text('client_message_id'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
-
-export const idempotencyKeys = pgTable('idempotency_keys', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull(),
-  userId: uuid('user_id').notNull(),
-  method: text('method').notNull(),
-  path: text('path').notNull(),
-  key: text('key').notNull(),
-  requestHash: text('request_hash').notNull(),
-  responseStatus: integer('response_status').notNull(),
-  responseBody: text('response_body').notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-}, (t) => [
-  uniqueIndex('idempotency_scope_uidx').on(t.organizationId, t.userId, t.method, t.path, t.key),
-]);
-
-export const auditLogs = pgTable('audit_logs', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull(),
-  actorUserId: uuid('actor_user_id'),
-  action: text('action').notNull(),
-  entity: text('entity').notNull(),
-  entityId: uuid('entity_id'),
-  metadata: text('metadata'),
-  ip: text('ip'),
-  requestId: text('request_id'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  index('audit_logs_org_time_idx').on(t.organizationId, t.createdAt),
-]);
-
-export const exportJobs = pgTable('export_jobs', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull(),
-  userId: uuid('user_id').notNull(),
-  type: text('type').notNull(), // sales_xlsx | sales_pdf | stock_xlsx | stock_pdf
-  status: text('status').notNull(), // pending | running | done | failed
-  params: text('params').notNull(),
-  filePath: text('file_path'),
-  error: text('error'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  finishedAt: timestamp('finished_at', { withTimezone: true }),
-});
-
-export const dailyMetrics = pgTable('daily_metrics', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  organizationId: uuid('organization_id').notNull(),
-  outletId: uuid('outlet_id').notNull(),
-  date: text('date').notNull(), // WITA YYYY-MM-DD
-  omsetNetIdr: bigint('omset_net_idr', { mode: 'number' }).notNull().default(0),
-  omsetGrossIdr: bigint('omset_gross_idr', { mode: 'number' }).notNull().default(0),
-  cogsIdr: bigint('cogs_idr', { mode: 'number' }).notNull().default(0),
-  opexIdr: bigint('opex_idr', { mode: 'number' }).notNull().default(0),
-  wasteIdr: bigint('waste_idr', { mode: 'number' }).notNull().default(0),
-  trxCount: integer('trx_count').notNull().default(0),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [
-  uniqueIndex('daily_metrics_outlet_date_uidx').on(t.outletId, t.date),
-  index('daily_metrics_org_date_idx').on(t.organizationId, t.date),
-]);
-
-export const documentCounters = pgTable('document_counters', {
-  organizationId: uuid('organization_id').notNull(),
-  outletId: uuid('outlet_id'), // nullable for org-level TRF
-  kind: text('kind').notNull(), // INV | TRF
-  yyyymmdd: text('yyyymmdd').notNull(),
-  lastValue: integer('last_value').notNull(),
-}, (t) => [
-  uniqueIndex('doc_counters_uidx').on(t.organizationId, t.outletId, t.kind, t.yyyymmdd),
-]);
-```
-
-Catatan circular FK: `sales.cashierStaffId` → `staff`; definisikan `staff` sebelum `sales` di file yang sama atau pakai `AnyPgColumn`. `cashShifts` sebelum `sales` jika FK shift.
-
-`ai_messages.suggestions`: kolom `jsonb` lebih baik:
-
-```ts
-suggestions: jsonb('suggestions').$type<string[]>(),
-```
-
-Sama untuk `auditLogs.metadata` dan `exportJobs.params`.
+- **ai_conversations** — `organization_id`, `user_id`, `deleted_at`.
+- **ai_messages** — `conversation_id`, `role`, `text`, `suggestions` (json), `client_message_id`.
 
 ---
 
@@ -1019,61 +474,38 @@ Sama untuk `auditLogs.metadata` dan `exportJobs.params`.
 
 ### 7.1 Money
 
-| Jenis | Tipe | Contoh |
+| Konsep | Tipe | Contoh |
 |---|---|---|
-| Harga jual, total, gaji, loss, omset | `bigint` rupiah | `28000` |
-| Qty resep/stok | `numeric(14,4)` | `180.0000` ml |
-| Unit cost / avg cost | `numeric(14,4)` | `18.5000` Rp/ml |
+| Harga jual, total, gaji, loss, omset | `integer` rupiah | `28000` |
+| Qty resep/stok | `real` | `180.0` ml |
+| Unit cost / avg cost | `real` | `18.5` Rp/ml |
+| `amount_idr` movement | `integer` (hasil pembulatan) | `3330` |
 
-JSON: integer tetap number JSON; numeric di-parse `Number` (4 desimal cukup aman < 2^53 untuk qty F&B).
-
-`amountIdr` pada movement = `Math.round(abs(qty) * Number(unitCost))`.
-
-Alasan tidak millirupiah: UI dan seed memakai Rp 18.5/ml; numeric 4 desimal cukup sampai 0.0001 rupiah/unit. Alasan tidak numeric untuk total: `formatCurrency` FE 0 desimal; menghindari drift 115500.0000001.
+JSON API selalu mengirim number; tidak ada string desimal.
 
 ### 7.2 Weighted average
 
-IN (`purchase_in`, `adjustment_in`, `transfer_in`, `sale_void_in` jika mengembalikan cost snapshot):
+Saat `purchase_in` / `adjustment_in`:
 
 ```
-newQty = oldQty + inboundQty
-newAvg = (oldQty * oldAvg + inboundQty * inboundCost) / newQty
+newQty   = oldQty + qty
+newAvg   = ((oldQty * oldAvg) + (qty * unitCost)) / newQty   // newQty > 0
 ```
 
-Jika `oldQty = 0`, `newAvg = inboundCost`.
-
-OUT (`sale_out`, `adjustment_out`, `transfer_out`, `waste_out`): `qtyOnHand -= qty`; **avg tidak berubah**. `unitCost` movement = avg sebelum update.
-
-Opname: `variance > 0` diperlakukan IN dengan cost = avg (atau purchasePrice jika avg 0); `variance < 0` OUT.
-
-Transfer create: OUT gudang asal (avg cost tercatat di line); receive: IN gudang tujuan dengan cost = line.unitCost (bukan avg tujuan sebelum).
+Saat `sale_out` / `waste_out` / `transfer_out`: qty berkurang, `avg_unit_cost` **tidak berubah**. COGS dihitung dari avg cost saat transaksi.
 
 ### 7.3 HPP produk (preview)
 
-Untuk tiap recipe line:
-
-- `ingredient`: `unitCost = balance.avgUnitCost` gudang default outlet aktif, fallback `ingredient.lastPurchaseUnitCost` / `purchasePriceIdr`.
-- `product` (BOM nested, contoh croissant jadi): pakai avg finished good, **satu tingkat** (tidak rekursif v1).
-
-```
-hppNumeric = Σ qty * unitCost
-hppIdr = round(hppNumeric)
-marginPct = (sellingPriceIdr - hppIdr) / sellingPriceIdr * 100
-```
-
-Grade sesuai PRD §6.6.
+`POST /api/v1/products/preview-hpp` menjumlahkan `recipe_lines.qty * avg_unit_cost` (atau `last_purchase_unit_cost` bila saldo belum ada) untuk semua komponen. Untuk `component_type = 'product'`, resep diekspansi rekursif.
 
 ### 7.4 Konkurensi stok
 
-Di dalam `db.transaction`:
+D1/SQLite tidak mendukung `SELECT ... FOR UPDATE`. Implementasi memakai **`db.batch()`** yang dieksekusi atomik oleh D1:
 
-```sql
-SELECT * FROM inventory_balances
-WHERE warehouse_id = $1 AND item_type = $2 AND item_id = $3
-FOR UPDATE;
-```
-
-Jika row belum ada, `INSERT` lalu lock. Isolation default READ COMMITTED + FOR UPDATE cukup untuk <50 kasir. Jangan hitung available di JS tanpa lock.
+- `sales.service.ts` — insert header/items, update `inventory_balances`, insert `stock_movements`, update `cash_shifts` dalam satu batch.
+- `inventory.service.ts`, `transfers.service.ts`, `opnames.service.ts`, `wastes.service.ts` — pola yang sama.
+- Validasi ketersediaan (`qty_on_hand - qty_reserved`) dilakukan sebelum batch; CHECK constraint menjadi pengaman terakhir.
+- Untuk kebutuhan yang membutuhkan transaksi multi-statement di luar request (seed), dipakai `db.transaction()`.
 
 ---
 
@@ -1081,164 +513,99 @@ Jika row belum ada, `INSERT` lalu lock. Isolation default READ COMMITTED + FOR U
 
 ### 8.1 Password
 
-- Min 8 karakter (Zod).
-- Hash `argon2id`, `memoryCost: 19456`, `timeCost: 2`, `parallelism: 1` (OWASP).
-- Verify `argon2.verify`.
+- Hash **PBKDF2-SHA256**, 100.000 iterasi, salt 16 byte, key 32 byte (`src/lib/password.ts`).
+- Format tersimpan: `pbkdf2_sha256$iterations$saltHex$derivedHex`.
+- Verifikasi memakai `crypto.subtle` + perbandingan timing-safe.
+- Tidak memakai argon2/bcrypt (kompatibilitas Web Crypto di Workers).
 
-### 8.2 JWT
+### 8.2 JWT & refresh
 
-Access (15 menit):
-
-```json
-{
-  "sub": "<userId>",
-  "org": "<organizationId>",
-  "role": "owner",
-  "sid": "<refreshTokenId>",
-  "typ": "access"
-}
-```
-
-User pending (baru register, belum langkah 3) **tidak** mendapat access; hanya `registrationId`. Setelah OTP: `onboardingToken` JWT `typ=onboarding` 15 menit, `sub=userId`, tanpa `org`.
-
-Refresh: opaque random 32 bytes, simpan `sha256` di `refresh_tokens`. JWT refresh **tidak** dipakai sebagai string raw di DB.
-
-Remember me: `expiresAt = now + 30d` vs `12h`.
-
-Login response:
-
-```json
-{
-  "data": {
-    "accessToken": "<jwt>",
-    "refreshToken": "<opaque>",
-    "expiresIn": 900,
-    "user": { "id": "...", "fullName": "...", "email": "...", "phone": "...", "jobTitle": "Owner / Pemilik Usaha" },
-    "organization": { "id": "...", "name": "Kopi Susu Teratur" },
-    "outlet": { "id": "...", "name": "Kopi Teratur Flagship" },
-    "subscription": { "planCode": "pro", "status": "active" }
-  }
-}
-```
-
-FE menyimpan `accessToken` ke `localStorage.auth_token`. Dokumentasikan `auth_refresh` untuk FE (PRD open Q4).
+- Access token: JWT HS256 (`jose`), payload `{ sub, org, role, sid, typ: 'access' }`, TTL **15 menit**.
+- Refresh token: opaque random token, **disimpan ter-hash** di `refresh_tokens`; TTL 12 jam (default) atau 30 hari bila `rememberMe`.
+- Onboarding token: JWT `typ: 'onboarding'`, TTL 15 menit.
+- Endpoint: `POST /auth/refresh`, `POST /auth/logout`.
 
 ### 8.3 OTP
 
-- 6 digit crypto random `randomInt(0, 1_000_000)`.
-- Simpan hash `sha256(pepper + code + email)`.
-- TTL 10 menit; resend min 60 detik dari `lastSentAt`; 5 salah → `lockedUntil = now+15m`.
-- Dev tanpa SMTP: log `OTP [register] email=... code=123456`.
+- Kode 6 digit, dikirim via Mailjet; disimpan sebagai hash (`code_hash`) dengan `OTP_PEPPER`.
+- TTL 10 menit; maksimum 5 percobaan; lock 15 menit setelah melewati batas.
+- Endpoint: `POST /auth/otp/verify`, `POST /auth/otp/resend`.
 
 ### 8.4 Forgot password
 
-Token 32 bytes, hash di DB, TTL 1 jam. Link `https://app.teratur.id/reset-password?token=` (FE belum ada; API tetap). Sukses reset → `revokedAt=now` semua refresh user.
+- `POST /auth/forgot-password` membuat token di `password_reset_tokens` (hash, TTL 10 menit) dan mengirim email.
+- `POST /auth/reset-password` memverifikasi token lalu mengganti `password_hash`.
 
 ---
 
 ## 9. Error envelope, pagination, idempotency
 
-Sukses item:
-
-```json
-{ "data": { }, "requestId": "req_01J..." }
-```
-
-Sukses list:
+### 9.1 Error
 
 ```json
 {
-  "data": [],
-  "meta": { "page": 1, "limit": 20, "total": 0 },
-  "requestId": "req_01J..."
+  "error": { "code": "VALIDATION_ERROR", "message": "Data request tidak valid", "details": [] },
+  "requestId": "…"
 }
 ```
 
-Error: sesuai PRD §12. `errorHandler` memetakan `ZodError` → 400 `VALIDATION_ERROR` details path/message; `HttpError` custom; unknown → 500 `INTERNAL_ERROR` (jangan bocorkan stack).
+Status yang dipakai: `400` validasi/bisnis, `401` unauthenticated, `403` forbidden/plan, `404` not found, `409` konflik stok/idempotency, `500` internal. `422` dan `501` hanya untuk kasus khusus (roster/performance = 501).
 
-Query pagination Zod:
+### 9.2 Pagination
 
-```ts
-z.object({
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(100).default(20),
-});
-```
+`paginationSchema`: `page ≥ 1` (default 1), `limit` 1–100 (default 20). Response: `{ data, meta: { page, limit, total }, requestId }`.
 
-`offset = (page-1)*limit`.
+### 9.3 Idempotency
 
-Idempotency middleware: wajib untuk `POST /sales` dan `POST /transfers`. Header `Idempotency-Key` UUID. Hash body canonical JSON. TTL 24 jam. Unique violation race: catch dan replay.
+- Header `Idempotency-Key` wajib (UUID) pada `POST /pos/sales` dan `POST /transfers`.
+- Scope: `organization_id + user_id + method + path + key`.
+- Body di-hash SHA-256 (canonical JSON). Key sama + body sama → response tersimpan dikembalikan dengan header `X-Idempotent-Replay: true` dan status asli (201).
+- Key sama + body beda → `409 IDEMPOTENCY_CONFLICT`.
+- Record in-flight (`response_status = 0`) → `409 REQUEST_IN_PROGRESS`.
+- TTL 24 jam.
 
 ---
 
 ## 10. Zod schemas (inti)
 
-`src/lib/zod-helpers.ts`: `idr = z.number().int().min(0)`, `qty = z.number().positive()`, `uuid = z.string().uuid()`.
-
 ### Auth
 
 ```ts
-export const registerStartBody = z.object({
+registerStartSchema = z.object({
   fullName: z.string().min(1).max(120),
   email: z.string().email(),
-  phone: z.string().min(8).max(20),
+  phone: z.string().min(11).max(20),
   password: z.string().min(8).max(128),
 });
 
-export const otpVerifyBody = z.object({
+otpVerifySchema = z.object({
   registrationId: z.string().uuid(),
   otp: z.string().regex(/^\d{6}$/),
 });
 
-export const registerCompleteBody = z.object({
+registerCompleteSchema = z.object({
   onboardingToken: z.string().min(1),
   businessName: z.string().min(1).max(160),
   businessType: z.enum(['restaurant', 'retail', 'service']),
-  country: z.string().min(1),
+  country: z.string().min(1).default('Indonesia'),
   province: z.string().min(1),
   city: z.string().min(1),
-  plan: z.enum(['Teratur Free', 'Teratur Pro', 'free_trial', 'starter', 'growth', 'pro', 'business']),
+  plan: z.enum(['Teratur Free','Teratur Pro','free_trial','starter','growth','pro','business']),
   acceptedTerms: z.literal(true),
 });
 
-export const loginBody = z.object({
+loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
   rememberMe: z.boolean().default(false),
 });
 ```
 
-### Ingredients / products / sales (ringkas)
+### POS
 
 ```ts
-export const ingredientBody = z.object({
-  sku: z.string().min(1).max(32),
-  name: z.string().min(1).max(160),
-  category: z.enum(['dairy', 'coffee_bean', 'syrup', 'packaging', 'flavor_powder', 'other']),
-  uom: z.enum(['ml', 'gram', 'kg', 'pcs', 'liter', 'botol', 'karton', 'pouch', 'pack']),
-  purchasePriceIdr: z.number().int().min(0),
-  purchaseUnitCost: z.number().nonnegative().optional(),
-  minStock: z.number().min(0),
-  leadTimeDays: z.number().int().min(0).max(365).optional(),
-  supplierId: z.string().uuid().optional(),
-  supplierName: z.string().max(160).optional(),
-});
-
-export const productBody = z.object({
-  name: z.string().min(1).max(160),
-  category: z.string().min(1).max(80),
-  sku: z.string().max(32).optional(),
-  sellingPriceIdr: z.number().int().min(0),
-  kind: z.enum(['made_to_order', 'finished_good', 'pre_order']),
-  recipe: z.array(z.object({
-    componentType: z.enum(['ingredient', 'product']),
-    componentId: z.string().uuid(),
-    qty: z.number().positive(),
-  })).default([]),
-});
-
-export const saleBody = z.object({
-  orderType: z.enum(['dine_in', 'takeaway', 'delivery']),
+posSaleSchema = z.object({
+  orderType: z.enum(['dine_in', 'takeaway', 'delivery']).default('dine_in'),
   paymentMethod: z.enum(['qris', 'cash', 'debit', 'bank_transfer']),
   discountIdr: z.number().int().min(0).default(0),
   taxIdr: z.number().int().min(0).default(0),
@@ -1252,663 +619,417 @@ export const saleBody = z.object({
 });
 ```
 
-Response produk menyertakan `hppIdr`, `marginPct`, `marginGrade`, `recipe[]`.
+Override `unitPriceIdr` hanya diizinkan untuk `owner`, `admin`, atau `store_manager`.
 
 ---
 
 ## 11. REST API catalog
 
-Base: `http://localhost:3000/api/v1`. Auth: Bearer kecuali ditandai publik. Outlet write: header `X-Outlet-Id`.
-
-Label UI di response opsional via query `?locale=id` — v1 kembalikan enum API; FE yang mapping. Beberapa list boleh sertakan `label` untuk percepat wiring.
+Semua path di bawah `/api/v1` (alias `/api`). Semua endpoint terproteksi memakai `Authorization: Bearer`; endpoint outlet-scoped memerlukan `X-Outlet-Id`.
 
 ### 11.1 Public / health
 
-| Method | Path | Auth | Keterangan |
-|---|---|---|---|
-| GET | `/healthz` | no | `{ status: "ok", ts }` di root app, bukan `/api/v1` |
-| GET | `/api/v1/meta` | no | `{ timezone: "Asia/Makassar", currency: "IDR", apiVersion: "v1" }` |
+| Method | Path | Keterangan |
+|---|---|---|
+| GET | `/healthz`, `/health` | Health check |
+| GET | `/openapi.json` | OpenAPI 3.1 |
+| GET | `/api/v1/meta` | `{ timezone, currency, apiVersion }` |
 
 ### 11.2 Auth
 
-**POST `/api/v1/auth/register`** publik, rate 5/jam/IP.
+| Method | Path |
+|---|---|
+| POST | `/auth/register` |
+| POST | `/auth/otp/verify` |
+| POST | `/auth/register/complete` |
+| POST | `/auth/login` |
+| POST | `/auth/refresh` |
+| POST | `/auth/logout` |
+| POST | `/auth/change-password` |
+| POST | `/auth/otp/resend` |
+| POST | `/auth/forgot-password` |
+| POST | `/auth/reset-password` |
 
-Request: `registerStartBody`.
+### 11.3 Me / org / outlets / warehouses / billing
 
-Response 201:
-
-```json
-{
-  "data": {
-    "registrationId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-    "email": "owner@bisnis.com",
-    "otpExpiresAt": "2026-09-04T10:10:00.000Z"
-  },
-  "requestId": "req_01J..."
-}
-```
-
-**POST `/api/v1/auth/otp/verify`** → 200 `{ data: { onboardingToken, expiresIn: 900 } }`. Salah: 401 `OTP_INVALID`. Kadaluarsa: 401 `OTP_EXPIRED`.
-
-**POST `/api/v1/auth/otp/resend`** `{ registrationId }` → 202. Cooldown: 429 `RATE_LIMITED`.
-
-**POST `/api/v1/auth/register/complete`** → 201 login payload. 401 onboarding invalid.
-
-**POST `/api/v1/auth/login`** → 200 login payload. 401 `INVALID_CREDENTIALS`. User pending tanpa org: 403 `ONBOARDING_REQUIRED`.
-
-**POST `/api/v1/auth/refresh`** `{ refreshToken }` → 200 `{ accessToken, refreshToken, expiresIn }` (rotasi: revoke lama, issue baru).
-
-**POST `/api/v1/auth/logout`** `{ refreshToken }` → 204. Auth optional.
-
-**POST `/api/v1/auth/forgot-password`** `{ email }` → 202 selalu.
-
-**POST `/api/v1/auth/reset-password`** `{ token, newPassword }` → 204.
-
-**POST `/api/v1/auth/change-password`** Bearer `{ oldPassword, newPassword }` → 204. Salah old: 401.
-
-### 11.3 Me / org / outlets / warehouses
-
-**GET `/api/v1/me`** → user + notif + sessionsCount.
-
-**PATCH `/api/v1/me`** `{ fullName?, jobTitle?, phone?, avatarUrl? }` email immutable v1.
-
-**PATCH `/api/v1/me/notification-preferences`** `{ lowStock, dailyReport, newTransaction, unpaidReminder }`.
-
-**GET `/api/v1/me/sessions`** daftar refresh belum revoke.
-
-**DELETE `/api/v1/me/sessions/:id`**.
-
-**POST `/api/v1/me/disable`** Owner only, body `{ confirmEmail }` → user `disabled`, revoke tokens.
-
-**GET `/api/v1/organizations/current`**
-
-**PATCH `/api/v1/organizations/current`** `{ name?, province?, city? }` Owner.
-
-**GET `/api/v1/billing/subscription`**
-
-```json
-{
-  "data": {
-    "planCode": "pro",
-    "status": "active",
-    "outletLimit": 1,
-    "features": {
-      "transfers": true,
-      "opname": true,
-      "waste": true,
-      "rop": true,
-      "aiDailyLimit": 1000,
-      "staffLimit": null,
-      "nettProfitIncludesOpex": true
-    }
-  }
-}
-```
-
-**GET `/api/v1/outlets`**  
-**POST `/api/v1/outlets`** Owner; 403 jika count ≥ outletLimit.  
-**GET/PATCH `/api/v1/outlets/:id`**  
-Field PATCH selaras profil: `name`, `businessType`, `address`, `city`, `phone`.
-
-**GET `/api/v1/outlets/:outletId/warehouses`**  
-**POST** `{ name, code, isDefault? }`  
-**PATCH `/api/v1/warehouses/:id`**
+| Method | Path |
+|---|---|
+| GET/PATCH | `/me` |
+| PATCH | `/me/notification-preferences` |
+| GET | `/me/sessions` |
+| DELETE | `/me/sessions/:id` |
+| POST | `/me/disable` |
+| GET/PATCH | `/organizations/current` |
+| GET/POST | `/outlets` |
+| GET/PATCH | `/outlets/:id` |
+| GET/POST | `/outlets/:outletId/warehouses` |
+| PATCH | `/warehouses/:id` |
+| GET | `/billing/subscription` |
 
 ### 11.4 Suppliers
 
-CRUD `/api/v1/suppliers`. Growth+ untuk POST penuh; Starter GET opsional kosong.
-
-### 11.5 Ingredients
-
-**GET `/api/v1/ingredients?search&category&page&limit`**  
-Response item:
-
-```json
-{
-  "id": "...",
-  "sku": "BB-001",
-  "name": "Fresh Milk Pasteurisasi 1L",
-  "category": "dairy",
-  "uom": "ml",
-  "purchasePriceIdr": 19,
-  "purchaseUnitCost": 18.5,
-  "minStock": 10000,
-  "leadTimeDays": 2,
-  "supplierName": "PT Greenfield Indonesia",
-  "status": "active",
-  "qtyOnHand": 42000
-}
-```
-
-**POST `/api/v1/ingredients`** 201  
-**PATCH `/api/v1/ingredients/:id`**  
-**DELETE** soft. 409 jika recipe atau movement ada dan `force` bukan Owner — tetap soft-delete + `isActive=false`, SKU tidak reused.
-
-### 11.6 Products
-
-**GET `/api/v1/products?search&page&limit`**  
-**POST `/api/v1/products`** generate SKU jika kosong (`P-` + initials + 2 digit, retry unique).  
-**GET `/api/v1/products/:id`** include recipe + hpp.  
-**PATCH** replace recipe array.  
-**POST `/api/v1/products/preview-hpp`** body recipe tanpa persist.  
-**DELETE** soft.
-
-`made_to_order` tanpa recipe → 400 `VALIDATION_ERROR`.
-
-### 11.7 Inventory
-
-**GET `/api/v1/inventory?search&itemType&warehouseId&page&limit`** butuh outlet.  
-Item: sku, name, itemType, warehouseId, warehouseName, qtyOnHand, qtyAvailable, minStock, uom, status (`ok|low|critical`).
-
-**POST `/api/v1/inventory/adjustments`** `{ itemType, itemId, direction: "in"|"out", qty, unitCost?, notes }`  
-IN tanpa unitCost dan avg=0 → 400.  
-OUT > available → 409 `INSUFFICIENT_STOCK`.
-
-**GET `/api/v1/inventory/:itemType/:itemId/movements?page&limit`**
-
-### 11.8 Transfers (Growth+)
-
-**GET `/api/v1/transfers?status&page&limit`**  
-**POST `/api/v1/transfers`** Idempotency-Key wajib.
-
-```json
-{
-  "fromWarehouseId": "...",
-  "toWarehouseId": "...",
-  "lines": [{ "itemType": "ingredient", "itemId": "...", "qty": 15 }]
-}
-```
-
-201 `{ noTransfer: "TRF/20260904/01", status: "in_transit" }`  
-Create: `qtyReserved += qty` **atau** langsung `transfer_out` mengurangi on-hand (PRD: keluar di create). Implementasi: on-hand -= qty di asal, **tidak** masuk tujuan dulu. qtyReserved tidak dipakai jika sudah fisik keluar.
-
-**POST `/api/v1/transfers/:id/receive`** → `transfer_in` tujuan, status completed.  
-**POST `/api/v1/transfers/:id/cancel`** → `transfer_in` balik ke asal (bukan sale_void type; pakai `adjustment_in`? **Pakai `transfer_in` ke gudang asal** dengan ref transfer). Hanya `in_transit`.
-
-### 11.9 Opname (Growth+)
-
-**GET `/api/v1/opnames`**  
-**POST `/api/v1/opnames`** `{ warehouseId, itemType, itemId, physicalQty, notes }`  
-Server isi `systemQty` dari balance terkunci.  
-**POST `/api/v1/opnames/:id/approve`**  
-**POST `/api/v1/opnames/:id/reject`**
-
-### 11.10 Waste (Growth+)
-
-**GET `/api/v1/wastes`**  
-**POST `/api/v1/wastes`** `{ warehouseId?, itemType, itemId, qty, reason, lossIdr? }`  
-Default warehouse = default outlet. `lossIdr` default `round(qty * avg)`. Movement `waste_out`.
-
-### 11.11 Sales / POS
-
-**POST `/api/v1/sales`** Idempotency-Key wajib, `X-Outlet-Id` wajib.
-
-201 contoh:
-
-```json
-{
-  "data": {
-    "id": "...",
-    "noNota": "INV/20260904/001",
-    "soldAt": "2026-09-04T06:25:00.000Z",
-    "soldAtDisplay": "04 Sep 2026, 14:25 WITA",
-    "cashier": { "staffId": null, "name": "Julian Firmansyah" },
-    "orderType": "dine_in",
-    "paymentMethod": "qris",
-    "subtotalIdr": 115000,
-    "discountIdr": 10000,
-    "taxIdr": 10500,
-    "totalIdr": 115500,
-    "cogsIdr": 31200,
-    "status": "paid",
-    "items": [
-      {
-        "productId": "...",
-        "name": "Es Kopi Susu Teratur",
-        "qty": 3,
-        "unitPriceIdr": 22000,
-        "lineTotalIdr": 66000
-      }
-    ]
-  }
-}
-```
-
-**GET `/api/v1/sales?search&paymentMethod&orderType&status&from&to&page&limit`**  
-`from`/`to` tanggal WITA `YYYY-MM-DD`.  
-**GET `/api/v1/sales/:id`**  
-**POST `/api/v1/sales/:id/cancel`** void + `sale_void_in`. 409 jika sudah cancelled. Kasir hanya hari WITA yang sama.
-
-Pending: **POST `/api/v1/sales` dengan status tidak ada di body v1** — selalu `paid`. Endpoint `PATCH` pending tidak di v1 kecuali butuh; sediakan field status untuk laporan.
-
-### 11.12 Expenses
-
-CRUD `/api/v1/expenses`. List query `search, category, datePreset=today|yesterday|custom, from, to`.  
-**GET `/api/v1/expenses/summary`** `{ todayTotalIdr, yesterdayTotalIdr, unpaidTotalIdr, todayCount }`.
-
-Server set `totalIdr = round(qty * unitPriceIdr)` ignore client total.
-
-### 11.13 Staff & shifts
-
-**GET/POST `/api/v1/staff`**  
-POST limit plan. Response Owner include salary; Store Manager **strip** `baseSalaryIdr`, `allowanceIdr`.  
-**PATCH/DELETE `/api/v1/staff/:id`**
-
-Aggregat list: `totalSalesHandledIdr`, `totalTrx` dari sales paid cashierStaffId (bukan kolom tersimpan).
-
-**GET `/api/v1/shifts?page`**  
-**POST `/api/v1/shifts/open`** `{ staffId, shiftName, startingCashIdr }` 409 `SHIFT_OPEN` jika ada open.  
-**POST `/api/v1/shifts/:id/close`** `{ actualPhysicalCashIdr, notes }` hitung cash/qris dari sales `cashShiftId` atau window waktu. Saat create sale, attach `cashShiftId` jika ada shift open.
-
-**GET `/api/v1/staff/roster|performance|payroll`** → 501 `{ error: { code: "NOT_IMPLEMENTED", message: "Roster/payroll Phase 2" } }`.
-
-### 11.14 Dashboard & reports
-
-**GET `/api/v1/dashboard?range=today|yesterday|week|month|custom&from&to&outletId`**
-
-```json
-{
-  "data": {
-    "kpis": {
-      "omsetNetIdr": 148500000,
-      "omsetGrossIdr": 150000000,
-      "trxCount": 1420,
-      "cogsIdr": 56430000,
-      "cogsRatioPct": 38.0,
-      "nettProfitIdr": 72850000,
-      "nettMarginPct": 49.0,
-      "criticalSkuCount": 4,
-      "wasteIdr": 420000,
-      "wastePct": 0.28,
-      "trends": { "omsetPct": 14.2, "cogsPct": -2.1, "profitPct": 18.5 }
-    },
-    "chart": [{ "month": "2026-01", "omsetIdr": 95000000, "cogsIdr": 38000000, "profitIdr": 45000000 }],
-    "lowStock": [{
-      "id": "...", "name": "...", "currentQty": 1.8, "minStock": 5, "uom": "kg",
-      "supplierName": "...", "status": "critical", "burnRatePerDay": 1.2
-    }],
-    "menuPerformance": [{ "name": "...", "soldCount": 384, "sellingPriceIdr": 32000, "cogsIdr": 9800, "marginPct": 69.4, "grossProfitIdr": 8524800 }],
-    "recentSales": [{ "id": "...", "noNota": "...", "totalIdr": 92000, "paymentMethod": "qris", "soldAt": "..." }]
-  }
-}
-```
-
-Range `month` dashboard chart: 6 bulan WITA (sesuai mock Jan–Jun). Implementasi: query `daily_metrics` grouped.
-
-**GET `/api/v1/reports/sales`** sama filter sales + meta.  
-**POST `/api/v1/reports/sales/export`** `{ format: "xlsx"|"pdf" }` → 202 `{ jobId }`.  
-**GET `/api/v1/reports/jobs/:jobId`** `{ status, downloadUrl? }`.
-
-**GET `/api/v1/reports/stock?from&to&search&category&status`**  
-Item sesuai PRD §6.16. Starter: field ROP `null` + feature flag. Growth+: isi rop.
-
-### 11.15 AI stub
-
-**POST `/api/v1/ai/chat`** `{ conversationId?, message, clientMessageId? }`  
-Rule-based:
-
-- keyword stok/reorder/kritis/bahan → query low stock
-- omset/penjualan/menu/laris → dashboard today
-- promo/bundle/diskon → template bundling dari top 2 menu
-- else → fallback
-
-Quota harian per org sesuai plan; 429 jika habis.
-
-**GET `/api/v1/ai/conversations/:id`**  
-**POST `/api/v1/ai/conversations/:id/reset`** soft-delete + new empty.
-
-### 11.16 Status codes ringkas
-
-| HTTP | Kapan |
+| Method | Path |
 |---|---|
-| 200/201/202/204 | sukses |
-| 400 | Zod / argumen |
-| 401 | JWT/OTP/password |
-| 403 | RBAC / `PLAN_REQUIRED` / `ONBOARDING_REQUIRED` |
-| 404 | tidak ada **atau** beda tenant |
-| 409 | stok, idempotency conflict, shift open, sku duplikat |
-| 429 | rate / OTP resend / AI quota |
-| 501 | roster/payroll/pro stubs |
-| 500 | bug |
+| GET | `/suppliers` |
+| GET | `/suppliers/:id` |
+| POST | `/suppliers` |
+| PATCH | `/suppliers/:id` |
+| DELETE | `/suppliers/:id` |
+
+### 11.5 Ingredients / products
+
+| Method | Path |
+|---|---|
+| GET | `/ingredients` |
+| GET | `/ingredients/:id` |
+| POST | `/ingredients` |
+| PATCH | `/ingredients/:id` |
+| DELETE | `/ingredients/:id` |
+| GET | `/products` |
+| POST | `/products/preview-hpp` |
+| GET | `/products/:id` |
+| POST | `/products` |
+| PATCH | `/products/:id` |
+| DELETE | `/products/:id` |
+
+### 11.6 Inventory
+
+| Method | Path |
+|---|---|
+| GET | `/inventory` |
+| POST | `/inventory/adjustments` |
+| GET | `/inventory/:itemType/:itemId/movements` |
+
+### 11.7 Transfers (Growth+)
+
+| Method | Path |
+|---|---|
+| GET | `/transfers` |
+| GET | `/transfers/:id` |
+| POST | `/transfers` (Idempotency-Key) |
+| POST | `/transfers/:id/receive` |
+| POST | `/transfers/:id/cancel` |
+
+### 11.8 Opname (Growth+)
+
+| Method | Path |
+|---|---|
+| GET | `/opnames` |
+| POST | `/opnames` |
+| POST | `/opnames/:id/approve` |
+| POST | `/opnames/:id/reject` |
+
+### 11.9 Waste (Growth+)
+
+| Method | Path |
+|---|---|
+| GET | `/wastes` |
+| POST | `/wastes` |
+
+### 11.10 POS / sales
+
+| Method | Path |
+|---|---|
+| GET | `/pos/menu` |
+| GET | `/pos/active-shift` |
+| POST | `/pos/sales` (Idempotency-Key) |
+| GET | `/pos/receipt/:id` |
+| POST | `/sales` |
+| GET | `/sales` |
+| GET | `/sales/:id` |
+| POST | `/sales/:id/cancel` |
+
+### 11.11 Expenses
+
+| Method | Path |
+|---|---|
+| GET | `/expenses/summary` |
+| GET | `/expenses` |
+| GET | `/expenses/:id` |
+| POST | `/expenses` |
+| PATCH | `/expenses/:id` |
+| DELETE | `/expenses/:id` |
+
+### 11.12 Staff / shifts / payroll
+
+| Method | Path |
+|---|---|
+| GET | `/staff` |
+| GET | `/staff/:id` |
+| POST | `/staff` |
+| PATCH | `/staff/:id` |
+| DELETE | `/staff/:id` |
+| GET | `/staff/roster` (501) |
+| GET | `/staff/performance` (501) |
+| GET | `/staff/payroll` (501, legacy stub) |
+| GET | `/shifts/active` |
+| GET | `/shifts` |
+| POST | `/shifts/open` |
+| POST | `/shifts/close` |
+| POST | `/shifts/:id/close` |
+| GET | `/payroll` |
+| POST | `/payroll` |
+
+Catatan: payroll sudah diimplementasikan di modul `/payroll`; stub `/staff/payroll` dipertahankan hanya untuk kompatibilitas dan mengembalikan 501.
+
+### 11.13 Dashboard & reports
+
+| Method | Path |
+|---|---|
+| GET | `/dashboard` |
+| GET | `/reports/sales` |
+| POST | `/reports/sales/export` |
+| GET | `/reports/jobs/:jobId` |
+| GET | `/reports/stock` |
+
+### 11.14 AI
+
+| Method | Path |
+|---|---|
+| POST | `/ai/chat` |
+| GET | `/ai/conversations/:id` |
+| POST | `/ai/conversations/:id/reset` |
+| POST | `/ai/advisor` |
+| GET | `/ai/context` |
+
+### 11.15 Status codes ringkas
+
+| Status | Pemakaian |
+|---|---|
+| 400 | validasi Zod, `INSUFFICIENT_STOCK` pada sale, outlet tidak diset |
+| 401 | token tidak valid/expired |
+| 403 | RBAC, plan gating |
+| 404 | resource tidak ditemukan / cross-tenant |
+| 409 | konflik stok pada adjustment/transfer/waste, idempotency |
+| 500 | error tak terduga |
+| 501 | `/staff/roster`, `/staff/performance`, `/staff/payroll` |
 
 ---
 
 ## 12. RBAC & plan middleware
 
-Permission string: `sales:create`, `inventory:adjust`, `opname:approve`, … mapping tabel PRD §8.2.
+- `authorize(...orgRoles)` untuk operasi owner/admin.
+- `authorizeStaff([...staffRoles], { allowOwnerAdmin = true })` untuk operasi staff.
+- `requirePlan(minPlan)` dengan level: `free_trial=0`, `starter=0`, `growth=1`, `pro=2`, `business=3`; status `expired` selalu ditolak.
+- `requireOutlet` memastikan `X-Outlet-Id` ada dan termasuk outlet yang diizinkan.
 
-```ts
-authorize('sales:create')
-requirePlan('growth') // min plan; trial=starter features; mapping order free_trial=0,starter=0,growth=1,pro=2,business=3
-```
-
-`free_trial` memakai flag starter. Expired subscription: read-only 403 pada POST dengan `PLAN_REQUIRED` `currentPlan` expired.
+**Known issue (perlu diperbaiki di kode, bukan dokumen):** `authorizeStaff` masih mendeklarasikan nama peran legacy `'manager' | 'cashier' | 'barista' | 'kitchen' | 'helper'`, sedangkan `staffRoleEnum` memakai `store_manager`, `head_barista`, `barista`, `cashier`, `cook`, `helper`. Akibatnya `store_manager`, `head_barista`, dan `cook` tidak cocok dengan daftar yang diizinkan. Sampai diperbaiki, gunakan `orgRole` owner/admin untuk operasi tersebut.
 
 ---
 
 ## 13. Timezone
 
-`src/lib/time.ts` memakai `Asia/Makassar`.
-
-- Simpan UTC.
-- `date` expense/staff = kalender WITA.
-- Filter `from=2026-09-04` → `[2026-09-03T16:00:00Z, 2026-09-04T16:00:00Z)` (WITA UTC+8).
-- `soldAtDisplay` format `dd MMM yyyy, HH:mm WITA` (bukan WIB).
+- `APP_TZ` default `Asia/Makassar` (WITA, UTC+8, tanpa DST).
+- Helper `src/lib/time.ts`: `getWitaDateString`, `formatWitaDisplay`, `isSameWitaDay`, `witaDayRangeToUtc`.
+- Response menyertakan `soldAt` (ISO UTC) dan `soldAtDisplay` (format WITA).
+- **Known issue:** filter daftar sales (`sales.repo.ts`) memakai `from`/`to` sebagai `T00:00:00.000Z`/`T23:59:59.999Z` (UTC), bukan rentang WITA. Perlu diselaraskan dengan `witaDayRangeToUtc`.
 
 ---
 
-## 14. Migrations, seed, Docker
+## 14. Migrations, seed, D1
 
-`drizzle.config.ts`: schema `./src/db/schema/index.ts`, out `./drizzle/migrations`, dialect postgresql.
+`drizzle.config.ts`: schema `./src/db/schema/index.ts`, out `./drizzle/migrations`, `dialect: 'sqlite'`.
 
-Alur: ubah schema → `npm run db:generate` → review SQL → `db:migrate` di boot `server.ts` (optional env `MIGRATE_ON_BOOT`).
+Alur:
 
-**Seed** `SEED_DEMO=true` only `NODE_ENV!==production`:
-
-| | |
-|---|---|
-| User | Julian Firmansyah / `owner@teratur.id` / `12345678` |
-| Org | Kopi Susu Teratur, Sulawesi Tengah / Palu atau Jakarta Pusat (profil mock Jakarta — **pilih Jakarta Pusat** selaras profil) |
-| Outlet | Kopi Teratur Flagship, `coffee_bakery` |
-| Plan | `pro` active |
-| Gudang | Gudang Utama (Central) default + Chiller Utama A-1 |
-| Ingredients | BB-001…BB-005 sesuai mock bahan |
-| Products | Es Kopi Susu, Caramel Macchiato, croissant, dll + recipe |
-| Balances | angka mock inventory |
-| Sales | beberapa INV/20260802/* |
-| Staff | Rian, Bayu, Salsa, … |
-| Shifts | satu open |
-
-Password seed di-hash argon2id, bukan plaintext.
-
-`docker-compose.yml`:
-
-```yaml
-services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: teratur
-      POSTGRES_PASSWORD: teratur
-      POSTGRES_DB: teratur
-    ports: ["5432:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
-  api:
-    build: .
-    depends_on: [postgres]
-    environment:
-      DATABASE_URL: postgres://teratur:teratur@postgres:5432/teratur
-      PORT: 3000
-    ports: ["3000:3000"]
-volumes:
-  pgdata:
+```
+ubah schema → npm run db:generate → review SQL
+→ npm run db:migrate:local   (wrangler d1 migrations apply teratur-db --local)
+→ npm run db:migrate:remote  (produksi)
 ```
 
-Dockerfile: `node:22-alpine`, `npm ci --omit=dev`, `USER node`, `CMD ["node","dist/server.js"]`.
+Seed dijalankan oleh `src/db/seed.ts` saat `SEED_DEMO=true` dan database kosong. Seed membuat **4 organisasi demo, 8 outlet, 4 owner**:
+
+| Organisasi | Outlet | Owner |
+|---|---|---|
+| Kopi Teratur | Kopi Teratur - Braga, Kopi Teratur - Dago | `owner1@teratur.id` |
+| Seduh Selaras | Seduh Selaras - Senopati, Seduh Selaras - Kemang | `owner2@teratur.id` |
+| Rasa Kembara | Rasa Kembara - Malioboro, Rasa Kembara - Prawirotaman | `owner3@teratur.id` |
+| Nusa Rasa Hospitality | Nusa Rasa - Ubud, Nusa Rasa - Canggu | `owner4@teratur.id` |
+
+Password semua akun demo: **`password123`** (di-hash PBKDF2). Semua organisasi memakai plan `pro`, `outletLimit = 10`.
+
+`docker-compose.yml` dan `.env.example` adalah warisan desain PostgreSQL lama dan **tidak dipakai** oleh runtime Workers/D1.
 
 ---
 
 ## 15. Testing strategy
 
-Vitest + Supertest terhadap `app` (tanpa listen). DB: Postgres testcontainer **atau** database `teratur_test` + migrate per file + transaction rollback.
+Vitest, file aktual di `backend/tests/`:
 
-Wajib:
+| File | Fokus |
+|---|---|
+| `auth-plan.test.ts` | registrasi, OTP, login, plan gating |
+| `pos-idempotency.test.ts` | replay `Idempotency-Key`, konflik payload |
+| `sales-stock.test.ts` | pemotongan stok, resep, COGS |
+| `tenant-isolation.test.ts` | org A tidak bisa baca org B |
 
-1. Auth register→otp→complete→login.
-2. Tenant leak: org B 404.
-3. Sale MTO mengurangi BOM; stok kurang 409 + tidak ada sale row.
-4. Double POST sale same Idempotency-Key → 1 row.
-5. Transfer in_transit tidak menambah tujuan; receive menambah; cancel mengembalikan.
-6. Opname pending tidak mengubah stok; approve mengubah.
-7. Plan starter POST `/transfers` 403.
-8. Weighted avg: 10 @ 1000 + 10 @ 2000 → avg 1500.
-9. RBAC kasir tidak PATCH ingredients.
-10. Dashboard rumus omset=Σ totalIdr paid.
-
-Target coverage service stok/sales ≥ 80%.
+Tidak ada `setup.ts`/`helpers.ts` terpisah; helper didefinisikan per file. Test memakai D1 lokal (wrangler/vitest), bukan testcontainer PostgreSQL.
 
 ---
 
 ## 16. Observability
 
-- `pino` JSON. Field: `requestId`, `userId`, `organizationId`, `route`, `status`, `ms`.
-- Jangan log password, OTP, token.
-- Metrik in-memory/prom-client opsional v1: `http_request_duration_ms` histogram, `sales_created_total`, `stock_insufficient_total`. Expose `GET /metrics` internal only.
-- Alert (ops): p95 POS > 300ms 10 menit, 5xx > 1%, error `tenant` test CI fail = blocker.
-- `daily_metrics` di-update sinkron setelah sale/expense/waste (upsert) agar dashboard p95 < 500ms tanpa agregat ledger besar.
+- Logger JSON kustom (`src/lib/logger.ts`), redaksi `authorization`, `cookie`, `password`, `token`, `refreshToken`, `accessToken`, `resetToken`, `otpCode`.
+- Field: `level`, `msg`, `ts`, `requestId`, `userId`, `organizationId`, `route`, `status`, `ms`.
+- `requestId` dikembalikan di header `x-request-id` dan body error.
+- Tidak memakai `pino`.
 
 ---
 
 ## 17. Security & privacy
 
-- `helmet`, CORS allowlist, `trust proxy` jika di belakang nginx.
-- Rate limit: global 100/min/IP; login 10/min/IP; register 5/h; OTP 5/h.
-- SQL injection: parameterized Drizzle only; dilarang `sql.raw` dengan input user.
-- Path traversal export: file hanya di `exports/{orgId}/{jobId}`.
-- PII: email/phone; audit akses. Tidak ada log PII berlebih.
-- Secrets di env. JWT secret beda access/refresh.
-- Upload avatar v1: URL string saja (belum multipart) — kurangi attack surface.
-- Ancaman: IDOR tenant (mitigasi filter org + tes), oversell stok (FOR UPDATE), brute OTP (lock), replay sale (idempotency).
+- Password PBKDF2-SHA256 100k; token refresh/OTP/reset disimpan sebagai hash.
+- `secureHeaders()` global; CORS allowlist.
+- Validasi Zod pada semua body/query.
+- Parameterized query via Drizzle.
+- Isolasi tenant di setiap query.
+- Idempotency mencegah replay sale.
+- **Known issue:** middleware `rateLimit.ts` tersedia tetapi belum dipasang di `worker.ts`; rate limit global/login/OTP belum aktif.
 
 ---
 
 ## 18. Rollout
 
-1. Compose postgres + migrate + seed staging.
-2. FE `.env` `VITE_API_URL=https://api.staging.../api/v1`.
-3. Feature: auth dulu, master, POS, laporan.
-4. Flag `SEED_DEMO` off di prod.
-5. Rollback: migrasi hanya additive v1; jika gagal, revert image API (schema compatible). Jangan destructive drop di v1.
-
-Tidak ada payment; plan di-set seed/register.
+1. `wrangler d1 migrations apply teratur-db --remote`.
+2. Set secrets produksi (`wrangler secret put ...`).
+3. `npm run deploy`.
+4. Set `CORS_ORIGINS` ke domain frontend produksi.
+5. Frontend saat ini hardcoded ke `https://teratur-system-production.up.railway.app/api`; jika domain berubah, ubah `frontend/src/utils/constants.ts`.
 
 ---
 
 ## 19. Alternatives considered
 
-### Nest vs Express
+### Nest vs Hono
 
-| | Nest | Express (dipilih) |
-|---|---|---|
-| Struktur | Opiniated, DI | Manual folder modules |
-| Bundle | Lebih berat | Sesuai stack wajib PRD |
-| Learning | Decorator | Eksplisit middleware |
-
-Wajib Express; Nest ditolak.
+Hono dipilih karena ringan dan native untuk Workers; Nest terlalu berat dan tidak diperlukan.
 
 ### Prisma vs Drizzle
 
-| | Prisma | Drizzle (dipilih) |
-|---|---|---|
-| SQL | Abstraksi | Dekat SQL, mudah `FOR UPDATE` |
-| Bundle | Heavy client | Ringan |
-| Migrasi | Prisma migrate | drizzle-kit |
-
-`FOR UPDATE` stok lebih jelas di Drizzle.
+Drizzle dipilih karena dukungan D1/SQLite dan SQL eksplisit.
 
 ### Session cookie vs JWT
 
-| | Session | JWT access + refresh opaque (dipilih) |
-|---|---|---|
-| FE kini | Butuh cookie + CSRF | Sudah Bearer localStorage |
-| Revoke | Mudah | Refresh di DB, access pendek |
+JWT + refresh token dipilih agar APK dan web memakai kontrak yang sama.
 
-Session murni lebih aman vs XSS, tetapi FE sudah Bearer. Phase 2 bisa httpOnly cookie tanpa pecah resource model.
+### Ledger only vs mutable on-hand
 
-### Ledger only vs mutable on-hand only
-
-Hanya ledger → SUM berat untuk POS. Hanya on-hand → tidak ada audit HPP. **Hybrid** dipilih.
+Ledger append-only + snapshot `inventory_balances` dipilih untuk auditability dan performa baca.
 
 ### WAC vs last purchase HPP
 
-Last purchase lebih mudah, HPP melonjak. WAC dipilih (PRD). FIFO batch = Pro.
+Weighted average cost dipilih agar HPP stabil terhadap fluktuasi pembelian.
 
 ---
 
 ## 20. Risks
 
-| ID | Severity | Risiko | Mitigasi |
-|---|---|---|---|
-| R1 | High | Tenant leak | Tes isolasi CI, 404 cross-org, code review repo args |
-| R2 | High | Oversell stok kasir paralel | `FOR UPDATE`, tes race |
-| R3 | Med | FE masih `/api` tanpa v1 | Dokumentasikan env; 404 jelas |
-| R4 | Med | Numeric JSON precision | 4 desimal; tes round-trip |
-| R5 | Med | Dashboard lambat | `daily_metrics` upsert |
-| R6 | Low | OTP email gagal | Dev stdout; retry SMTP |
-| R7 | Med | Plan UI tidak selaras | Canonical PRD; register mapping |
-| R8 | Low | 501 roster mengecewakan UI | Response terstruktur; FE tetap mock tab |
+| ID | Risiko | Mitigasi |
+|---|---|---|
+| R1 | D1 tidak punya row lock | `db.batch()` atomik + CHECK constraint |
+| R2 | Oversell stok kasir paralel | validasi available + batch + constraint |
+| R3 | Filter tanggal UTC vs WITA | perbaiki repo memakai `witaDayRangeToUtc` |
+| R4 | Peran staff legacy vs enum | perbaiki `authorizeStaff` |
+| R5 | Rate limit belum aktif | pasang `rateLimit` di `worker.ts` |
+| R6 | Token APK di `shared_preferences` | pindah ke `flutter_secure_storage` atau dokumentasikan |
+| R7 | 501 roster/performance mengecewakan UI | response terstruktur; FE tetap mock |
 
 ---
 
 ## 21. Key Decisions
 
-1. **Stack Express+TS+PG+Drizzle+Zod** — mandat produk; Nest/Prisma ditolak.
-2. **Prefix `/api/v1`**; FE set `VITE_API_URL=http://localhost:3000/api/v1` — versioning tanpa memecah client lama (belum production).
-3. **Access JWT 15m + refresh opaque di DB** — selaras `Authorization: Bearer` di `frontend/src/api/client.ts`; remember 30 hari = TTL refresh.
-4. **argon2id** — standar modern vs bcrypt.
-5. **Money totals `bigint` rupiah; qty & unit cost `numeric(14,4)`** — menjawab PRD Q6; HPP 18.5/ml tetap akurat, struk tetap integer.
-6. **HPP = weighted average cost di `inventory_balances.avg_unit_cost`**, bukan last purchase — stabil vs lonjakan belanja.
-7. **Ledger append-only + snapshot on-hand**; tidak ada stok negatif; POS atomic BOM explosion.
-8. **`made_to_order` meledakkan bahan; `finished_good` hanya OUT produk** — PRD Q3.
-9. **Setiap baris tenant `organization_id`; 404 cross-tenant** — cegah enumerasi.
-10. **Timezone simpan UTC, bisnis hari WITA `Asia/Makassar`** — `frontend/src/utils/constants.ts`; label WIB di mock diabaikan.
-11. **Plan canonical `free_trial|starter|growth|pro|business`** — landing `Price` menang vs register/profil.
-12. **Idempotency-Key wajib POST sales & transfers** — kasir retry aman.
-13. **Error envelope seragam + requestId** — FE/observability.
-14. **Chat AI v1 rule-based stub, kontrak tetap** — bukan LLM.
-15. **`daily_metrics` denormalized** — dashboard p95 < 500ms.
-16. **npm + Node 22** — selaras ekosistem frontend lockfile style, LTS.
-17. **Tidak RLS v1** — filter aplikasi + tes; RLS later.
-18. **Export async job** — jangan blokir event loop POS.
-19. **Pajak = `taxIdr` input kasir** — PRD Q1.
-20. **Harga jual org-level v1** — PRD Q2.
+1. **Stack Workers + Hono + D1 + Drizzle + Zod** — sesuai runtime produksi.
+2. **Prefix `/api/v1` + alias `/api`** — kompatibilitas client.
+3. **PBKDF2-SHA256 100k** — kompatibel Web Crypto di Workers.
+4. **Money total `integer` rupiah; qty & unit cost `real`**.
+5. **Idempotency berbasis header `Idempotency-Key`**, replay ditandai `X-Idempotent-Replay`.
+6. **Nomor dokumen** `INV/YYYYMMDD/NNN` (sales) dan `TRANSFERS/YYYYMMDD/NNN` (transfer) dari `document_counters`.
+7. **Seed multi-org** dengan password `password123`.
+8. **Payroll di modul `/payroll`**; stub `/staff/payroll` = 501.
 
 ---
 
 ## 22. Open Questions
 
-1. Refresh token: localStorage vs cookie httpOnly (butuh kerja FE).
-2. Apakah `purchasePriceIdr` integer di form bahan cukup, atau FE harus kirim `purchaseUnitCost` 18.5? **Rekomendasi API menerima keduanya; jika hanya integer + uom ml, HPP kasar.**
-3. Multi-org per user? v1 satu membership; abaikan.
-4. Nomor nota restart per hari vs per bulan? **Per hari WITA** `INV/YYYYMMDD/NNN`.
-5. Apakah void mengembalikan avg cost dengan snapshot movement original (ya — `sale_void_in.unitCost = original sale_out.unitCost`, WAC formula IN).
-6. Avatar upload binary kapan?
-7. `GET /metrics` publik internal network only — auth?
+1. Apakah rate limit akan diaktifkan sebelum produksi?
+2. Apakah `store_manager`/`head_barista`/`cook` akan dipetakan di `authorizeStaff`?
+3. Apakah filter tanggal sales akan diubah ke WITA?
+4. Apakah token APK akan dipindah ke secure storage?
+5. Apakah `/staff/roster` dan `/staff/performance` tetap 501 untuk Phase 2?
 
 ---
 
 ## 23. References
 
-- PRD: `backend/PRD.md`
-- `frontend/src/api/client.ts`
-- `frontend/src/utils/constants.ts` (`Asia/Makassar`, API URL)
-- `frontend/src/pages/auth/LoginPage.tsx` / `RegisterPage.tsx`
-- `frontend/src/components/shared/MasterDataMenu/bahan-baku/index.tsx`
-- `frontend/src/components/shared/MasterDataMenu/produk/produk/index.tsx`
-- `frontend/src/components/shared/MasterDataMenu/inventory/index.tsx`
-- `frontend/src/pages/inventory/ManajemenPersediaanPage.tsx`
-- `frontend/src/pages/pengeluaran/PengeluaranContent.tsx`
-- `frontend/src/pages/karyawan/KaryawanPage.tsx`
-- `frontend/src/pages/reports/LaporanTransaksiPage.tsx`
-- `frontend/src/pages/reports/LaporanStokPage.tsx`
-- `frontend/src/components/shared/DashboardStatistik/default/index.tsx`
-- `frontend/src/pages/chat-ai/index.tsx`
-- `frontend/src/pages/profile/index.tsx`
-- `frontend/src/components/shared/Price/default/index.tsx`
-- `frontend/src/pages/help-center/index.tsx` (ROP)
+- Produk: [`backend/PRD.md`](./PRD.md)
+- Dokumen teknis gabungan: [`doctec.tex`](../doctec.tex)
+- Schema: `backend/src/db/schema/*.ts`
+- Migrasi: `backend/drizzle/migrations/0000_whole_red_wolf.sql`
+- Runtime: `backend/src/worker.ts`
+- OpenAPI: `backend/src/docs/openapi.ts`
+- Test: `backend/tests/*.test.ts`
 
 ---
 
 ## PR Plan
 
-Setiap PR independen reviewable; migrasi additive; tes ikut PR yang menambah perilaku.
-
 ### PR-01 — Scaffold runtime & health
 
-- **Title:** `chore: scaffold Express+TS, config Zod, healthz, docker compose postgres`
-- **Files:** `package.json`, `tsconfig.json`, `src/server.ts`, `src/app.ts`, `src/config/env.ts`, `src/lib/logger.ts`, `src/middleware/requestId.ts`, `src/middleware/errorHandler.ts`, `docker-compose.yml`, `Dockerfile`, `.env.example`
-- **Deps:** —
-- **Desc:** App boot, helmet/cors/pino, envelope error kosong, `GET /healthz`, `GET /api/v1/meta`. Belum ada DB.
+- **Files:** `package.json`, `tsconfig.json`, `wrangler.jsonc`, `src/worker.ts`, `src/lib/logger.ts`, `src/middleware/errorHandler.ts`
+- **Desc:** Hono app, secureHeaders/cors, requestId, `GET /healthz`, `GET /api/v1/meta`.
 
 ### PR-02 — Drizzle schema & migrasi awal
 
-- **Title:** `feat(db): initial PostgreSQL schema via Drizzle`
-- **Files:** `src/db/schema/*`, `drizzle.config.ts`, `drizzle/migrations/0000_init.sql`, `src/db/client.ts`
-- **Deps:** PR-01
-- **Desc:** Semua tabel §6, enums, index, FK. Belum seed bisnis (boleh smoke migrate).
+- **Files:** `src/db/schema/*.ts`, `drizzle/migrations/0000_whole_red_wolf.sql`, `drizzle.config.ts`
+- **Desc:** 34 tabel SQLite, enum, index, CHECK constraint.
 
-### PR-03 — Auth, OTP, JWT, seed demo owner
+### PR-03 — Auth, OTP, JWT, seed demo
 
-- **Title:** `feat(auth): register OTP, login refresh, demo seed`
-- **Files:** `src/modules/auth/*`, `src/lib/jwt.ts`, `src/lib/password.ts`, `src/lib/otp.ts`, `src/middleware/authenticate.ts`, `src/db/seed.ts`, `tests/auth.test.ts`
-- **Deps:** PR-02
-- **Desc:** Endpoint auth §11.2, argon2id, remember 30d, seed `owner@teratur.id`.
+- **Files:** `src/modules/auth/*`, `src/lib/{jwt,password,otp,mailer}.ts`, `src/db/seed.ts`
+- **Desc:** register 2 langkah, OTP, login, refresh, logout, reset password, seed multi-org.
 
-### PR-04 — Org, outlet, warehouse, me, billing flags
+### PR-04 — Org, outlet, warehouse, me, billing
 
-- **Title:** `feat(tenancy): organizations, outlets, profile, entitlements`
-- **Files:** `src/modules/me`, `organizations`, `outlets`, `warehouses`, `billing`, `src/middleware/authorize.ts`, `requirePlan.ts`, `requireOutlet.ts`, `tests/tenant-isolation.test.ts`
-- **Deps:** PR-03
-- **Desc:** CRUD outlet sesuai limit plan, profil/notif, GET subscription features.
+- **Files:** `src/modules/{me,organizations,outlets,warehouses,billing}/*`
+- **Desc:** profil, preferensi, sesi, outlet, gudang, entitlement plan.
 
-### PR-05 — Catalog: suppliers, ingredients, products+BOM, HPP preview
+### PR-05 — Catalog
 
-- **Title:** `feat(catalog): ingredients, products, recipes, HPP`
-- **Files:** `src/modules/suppliers`, `ingredients`, `products`, `src/lib/sku.ts`
-- **Deps:** PR-04
-- **Desc:** Master data UI bahan/produk; hitung margin grade; unique SKU per org.
+- **Files:** `src/modules/{suppliers,ingredients,products}/*`
+- **Desc:** CRUD supplier/bahan/produk, resep, preview HPP.
 
-### PR-06 — Inventory balances, ledger, adjustments
+### PR-06 — Inventory
 
-- **Title:** `feat(inventory): balances, movements, adjustments`
-- **Files:** `src/modules/inventory/*`, `src/lib/money.ts`, tes WAC
-- **Deps:** PR-05
-- **Desc:** List stok, MASUK/KELUAR, riwayat, CHECK non-negatif, FOR UPDATE.
+- **Files:** `src/modules/inventory/*`
+- **Desc:** saldo stok, adjustment, riwayat movement.
 
-### PR-07 — POS sales + recipe explosion + idempotency
+### PR-07 — POS sales + idempotency
 
-- **Title:** `feat(pos): create/list/cancel sales with stock explosion`
-- **Files:** `src/modules/sales/*`, `src/middleware/idempotency.ts`, `src/lib/documentNo.ts`, `tests/sales-stock.test.ts`
-- **Deps:** PR-06
-- **Desc:** POS p95 path; attach shift jika ada; upsert `daily_metrics`; cancel void stok.
+- **Files:** `src/modules/{pos,sales}/*`, `src/middleware/idempotency.ts`
+- **Desc:** create sale, recipe explosion, batch stok, nomor nota, replay.
 
-### PR-08 — Expenses + dashboard KPI
+### PR-08 — Expenses + dashboard
 
-- **Title:** `feat(analytics): expenses and dashboard KPIs`
-- **Files:** `src/modules/expenses/*`, `src/modules/dashboard/*`, `src/jobs/dailyMetrics.ts`
-- **Deps:** PR-07
-- **Desc:** CRUD pengeluaran, summary, dashboard sesuai rumus PRD §10.
+- **Files:** `src/modules/{expenses,dashboard}/*`
+- **Desc:** CRUD pengeluaran, KPI dashboard.
 
-### PR-09 — Growth ops: transfers, opname, waste
+### PR-09 — Growth ops
 
-- **Title:** `feat(stock-ops): transfers, opname, waste`
-- **Files:** `src/modules/transfers`, `opnames`, `wastes`
-- **Deps:** PR-06 (bisa paralel PR-07 setelah PR-06; merge setelah PR-06)
-- **Desc:** Gating `requirePlan('growth')`; idempotency transfer; approve opname.
+- **Files:** `src/modules/{transfers,opnames,wastes}/*`
+- **Desc:** transfer, opname approve/reject, waste.
 
-### PR-10 — Staff & cash shifts
+### PR-10 — Staff & shifts & payroll
 
-- **Title:** `feat(staff): directory and cash drawer shifts`
-- **Files:** `src/modules/staff`, `shifts`
-- **Deps:** PR-07 (sales attach shift)
-- **Desc:** CRUD staf, hide gaji manager, open/close shift, 501 roster/payroll.
+- **Files:** `src/modules/{staff,shifts,payroll}/*`
+- **Desc:** CRUD staf, shift buka/tutup, payroll stub & modul payroll.
 
-### PR-11 — Reports export + stock ROP
+### PR-11 — Reports
 
-- **Title:** `feat(reports): sales/stock reports and async export`
-- **Files:** `src/modules/reports/*`, `src/jobs/exportWorker.ts`
-- **Deps:** PR-08, PR-09 (ROP butuh movements)
-- **Desc:** Filter laporan, xlsx/pdf job, ROP Growth+.
+- **Files:** `src/modules/reports/*`
+- **Desc:** laporan sales/stock, export job, ROP gating.
 
-### PR-12 — AI stub + hardening tests
+### PR-12 — AI + hardening
 
-- **Title:** `feat(ai): rule-based chat stub; security rate limits`
-- **Files:** `src/modules/ai/*`, `src/middleware/rateLimit.ts`, tes quota
-- **Deps:** PR-08
-- **Desc:** Kontrak chat, keyword ke data nyata, limit plan.
-
-Urutan merge disarankan: 01→02→03→04→05→06→07→08, dengan 09 setelah 06, 10 setelah 07, 11 setelah 08+09, 12 setelah 08.
-
----
-
-*Dokumen ini merujuk PRD `backend/PRD.md` sebagai sumber kebenaran produk. Perubahan rumus KPI atau enum harus update kedua dokumen.*
+- **Files:** `src/modules/ai/*`, `tests/*`
+- **Desc:** chat/advisor/context, tenant isolation test, idempotency test.
